@@ -378,6 +378,19 @@ public sealed class CommandDispatcherTests : IDisposable
     }
 
     [Fact]
+    public async Task LongErrorText_IsCutToTelegramLimit()
+    {
+        using var bot = new BotHarness(isLlmPaid: true);
+        bot.KeyUsage.FailWith = new InvalidOperationException(new string('x', 5000));
+
+        await bot.DispatchAsync(TestMessages.Text("!usage"));
+
+        var text = Assert.Single(bot.SentTexts);
+        Assert.Equal(4096, text.Length);
+        Assert.EndsWith("…", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Album_IsAnsweredOnce()
     {
         static Message Part(string? caption)
