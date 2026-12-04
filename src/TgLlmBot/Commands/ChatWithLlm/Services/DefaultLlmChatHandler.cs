@@ -486,9 +486,17 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     истории уже не попали: корень ветки и самые свежие из остальных, в пределах бюджета.
     /// </summary>
     /// <remarks>
-    ///     В Telegram у всех сообщений цепочки реплаев общий <see cref="Message.MessageThreadId" /> -
-    ///     id её первого сообщения. Длинная цепочка быстро выходит за окно истории, и без её начала
-    ///     модель теряет нить разговора.
+    ///     <para>
+    ///         В Telegram у всех сообщений цепочки реплаев общий <see cref="Message.MessageThreadId" /> -
+    ///         id её первого сообщения. Длинная цепочка быстро выходит за окно истории, и без её начала
+    ///         модель теряет нить разговора.
+    ///     </para>
+    ///     <para>
+    ///         Ищутся сообщения ветки, отправленные раньше начала окна истории: окно - это все
+    ///         сообщения чата подряд, начиная с самого раннего в нём, и всё, что новее, модель и так
+    ///         видит. В оживлённой ветке её свежие сообщения целиком лежат в окне, и выборка по ним
+    ///         не дала бы ничего, кроме корня.
+    ///     </para>
     /// </remarks>
     private async Task<DbChatMessage[]> LoadThreadMessagesAsync(
         Message message,
@@ -507,7 +515,13 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             .Select(static x => x.MessageId)
             .Concat(currentMessageIds)
             .ToHashSet();
-        var rows = await _storage.SelectThreadMessagesAsync(chatId, threadId, message.MessageId, ThreadMessagesLimit, cancellationToken);
+        // Эфемерные сообщения (id 0) окно не определяют; пустое окно - история начинается с текущего сообщения
+        var windowStart = contextMessages
+            .Where(static x => !x.IsEphemeral)
+            .Select(static x => x.MessageId)
+            .DefaultIfEmpty(message.MessageId)
+            .Min();
+        var rows = await _storage.SelectThreadMessagesAsync(chatId, threadId, windowStart, ThreadMessagesLimit, cancellationToken);
         var candidates = rows
             .Where(x => !known.Contains(x.MessageId))
             .ToList();

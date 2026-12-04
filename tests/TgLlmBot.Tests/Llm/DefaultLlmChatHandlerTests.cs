@@ -310,6 +310,38 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task DenseReplyThread_BringsBackMessagesThatFellOutOfTheWindow()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Решили ехать на Алтай"));
+        setup.Storage.ContextWindow = 40;
+        setup.AddMessage(5, Ivan, "Корень ветки: куда едем в отпуск?", -600);
+        DbChatMessage? last = null;
+        for (var i = 0; i < 100; i++)
+        {
+            last = setup.AddMessage(100 + i, i % 2 == 0 ? Maria : Ivan, $"Ветка-{100 + i}", -300 + i, replyTo: 99 + i, threadId: 5);
+        }
+
+        var current = setup.AddMessage(300, Ivan, "Альфа, что решили?", 0, replyTo: 199, threadId: 5);
+
+        await setup.RunAsync(current, Ivan, replyTo: last, threadId: 5);
+
+        // Окно истории - сообщения 160..199, все из ветки. Догружаются корень и сообщения ветки,
+        // выпавшие из окна прямо перед ним, - а не то, что модель и так видит
+        var conversation = AllText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains(ChatTranscriptFormat.ThreadStartNote, conversation, StringComparison.Ordinal);
+        Assert.Contains("Корень ветки: куда едем в отпуск?", conversation, StringComparison.Ordinal);
+        Assert.Contains("#130 | ", conversation, StringComparison.Ordinal);
+        Assert.Contains("#159 | ", conversation, StringComparison.Ordinal);
+        Assert.DoesNotContain("#129 | ", conversation, StringComparison.Ordinal);
+        Assert.Contains(ChatTranscriptFormat.ThreadGapNote, conversation, StringComparison.Ordinal);
+        Assert.Single(AllIndexes(conversation, "#160 | "));
+        Assert.Single(AllIndexes(conversation, "#199 | "));
+        // Ранние сообщения ветки идут до пометки о разрыве, окно истории - после
+        Assert.True(conversation.IndexOf("#159 | ", StringComparison.Ordinal) < conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal));
+        Assert.True(conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal) < conversation.IndexOf("#160 | ", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task LimitExceeded_EphemeralNoticeStaysInHistoryAsServiceNote()
     {
         using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Отвечаю Марии"));
@@ -402,6 +434,19 @@ public class DefaultLlmChatHandlerTests
         return last.ValueKind is JsonValueKind.String
             ? last.GetString()!
             : string.Concat(last.EnumerateArray().Where(static x => x.GetProperty("type").GetString() == "text").Select(static x => x.GetProperty("text").GetString()));
+    }
+
+    private static List<int> AllIndexes(string text, string value)
+    {
+        var result = new List<int>();
+        var index = text.IndexOf(value, StringComparison.Ordinal);
+        while (index >= 0)
+        {
+            result.Add(index);
+            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
+        }
+
+        return result;
     }
 
     private static string AllText(string body)
