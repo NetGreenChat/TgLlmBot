@@ -19,11 +19,14 @@ public interface IMediaRecognitionQueues
     IReadOnlyDictionary<long, ChannelReader<MediaRecognitionJob>> Readers { get; }
 
     /// <summary>
-    ///     Помещает задание в очередь чата, к которому оно относится.
+    ///     Помещает задание в очередь чата, к которому оно относится. Никогда не ждёт места в очереди.
     /// </summary>
     /// <returns>
-    ///     <see langword="false" />, если для чата нет очереди, очередь завершена или задание
-    ///     отброшено переполнившейся очередью. Недоделанное подберёт подчистка.
+    ///     <see langword="true" />, если задание встало в очередь и будет обработано;
+    ///     <see langword="false" />, если для чата нет очереди, очередь завершена или заполнена.
+    ///     Не поставленное задание никуда не девается молча: вложение остаётся в базе недоделанным
+    ///     (<see cref="TgLlmBot.DataAccess.Models.DbMediaRecognitionStatus.Pending" />), и его подберёт
+    ///     следующий проход подчистки.
     /// </returns>
     bool TryEnqueue(long chatId, MediaRecognitionJob job);
 
