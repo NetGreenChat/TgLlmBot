@@ -372,6 +372,7 @@ public partial class Program
         // LLM Chat
         builder.Services.AddModelInfoTool();
         builder.Services.AddSingleton(new DefaultLlmChatHandlerOptions(config.Telegram.BotName, config.Llm.DefaultResponse));
+        builder.Services.AddSingleton<LlmResponseDelivery>();
         builder.Services.AddSingleton<ILlmChatHandler, DefaultLlmChatHandler>();
         // DataAccess
         builder.Services.AddDbContext<BotDbContext>(dbContextOptions =>
