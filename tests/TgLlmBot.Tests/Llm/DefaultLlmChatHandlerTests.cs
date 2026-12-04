@@ -1,0 +1,468 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging.Abstractions;
+using Telegram.Bot.Types;
+using Telegram.Bot.Types.Enums;
+using TgLlmBot.Commands.ChatWithLlm;
+using TgLlmBot.Commands.ChatWithLlm.Services;
+using TgLlmBot.Configuration.Options.Llm;
+using TgLlmBot.Configuration.TypedConfiguration.Llm;
+using TgLlmBot.DataAccess.Models;
+using TgLlmBot.Services.Llm;
+using TgLlmBot.Services.Llm.Multimodal;
+using TgLlmBot.Services.Media;
+using TgLlmBot.Services.Telegram.Markdown;
+using TgLlmBot.Tests.Llm.Fakes;
+
+namespace TgLlmBot.Tests.Llm;
+
+public class DefaultLlmChatHandlerTests
+{
+    private const long ChatId = TranscriptTestData.ChatId;
+    private const long MegaByte = 1024 * 1024;
+
+    private static readonly DateTime Now = new(2026, 12, 4, 10, 15, 0, DateTimeKind.Utc);
+
+    private static readonly User Self = new()
+    {
+        Id = FakeTelegramApi.BotId,
+        IsBot = true,
+        FirstName = "Альфа",
+        Username = "alpha_test_bot"
+    };
+
+    private static readonly User Ivan = new()
+    {
+        Id = 1001,
+        FirstName = "Иван",
+        Username = "ivan"
+    };
+
+    private static readonly User Maria = new()
+    {
+        Id = 1002,
+        FirstName = "Мария",
+        Username = "masha"
+    };
+
+    [Fact]
+    public async Task RejectedVideo_IsDroppedAndRequestRetriedWithPicture()
+    {
+        using var setup = new Setup((index, _) => index == 0
+            ? FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "video decode error: invalid data found when processing input")
+            : FakeLlmServer.TextResponse("На картинке кот, видео не открылось"));
+        var replied = setup.AddMessage(9, Maria, null, -2, media: Media(DbMediaKind.Photo, "p1"));
+        replied.Caption = "Смотри, кот";
+        var current = setup.AddMessage(10, Ivan, null, 0, replyTo: 9, media: Media(DbMediaKind.Video, "v1"));
+        current.Caption = "Альфа, сравни";
+        setup.Preparer.Prepared["p1"] = PreparedMedia.Image([1, 2, 3], "image/png");
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile([4, 5, 6], "video/webm");
+
+        await setup.RunAsync(current, Ivan, replyTo: replied);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        Assert.Contains("video_url", setup.Llm.Requests[0], StringComparison.Ordinal);
+        Assert.Contains("image_url", setup.Llm.Requests[0], StringComparison.Ordinal);
+        var retry = setup.Llm.Requests[1];
+        Assert.DoesNotContain("video_url", retry, StringComparison.Ordinal);
+        Assert.Contains("image_url", retry, StringComparison.Ordinal);
+        var text = LastUserText(retry);
+        Assert.Contains("[видео: Разглядеть не удалось: сервер модели не смог открыть это вложение.]", text, StringComparison.Ordinal);
+        Assert.Contains("[картинка - это медиа-часть 1 этого запроса, смотри её сам]", text, StringComparison.Ordinal);
+        Assert.Equal("На картинке кот, видео не открылось", Assert.Single(setup.Telegram.Sent).Text);
+        Assert.Equal(0, setup.Limits.Refunded);
+    }
+
+    [Fact]
+    public async Task RejectedOnlyAttachment_IsDescribedWithText()
+    {
+        using var setup = new Setup((index, _) => index == 0
+            ? FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "video decode error")
+            : FakeLlmServer.TextResponse("Видео не открылось"));
+        var media = Media(DbMediaKind.Video, "v1");
+        media.ShortDescription = "Кот прыгает на стол";
+        var current = setup.AddMessage(10, Ivan, null, 0, media: media);
+        current.Caption = "Альфа, что тут?";
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile([4, 5, 6], "video/webm");
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        Assert.DoesNotContain("video_url", setup.Llm.Requests[1], StringComparison.Ordinal);
+        Assert.Contains("[видео: Кот прыгает на стол]", LastUserText(setup.Llm.Requests[1]), StringComparison.Ordinal);
+        Assert.Single(setup.Telegram.Sent);
+    }
+
+    [Fact]
+    public async Task UnsupportedAttachment_KeepsItsMetadataInRequest()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Открыть файл не могу"));
+        var document = new DbChatMessageMedia
+        {
+            Order = 1,
+            Kind = DbMediaKind.Document,
+            FileUniqueId = "doc",
+            FileName = "report.pdf",
+            MimeType = "application/pdf",
+            FileSize = 1258291,
+            Status = DbMediaRecognitionStatus.Unsupported,
+            ShortDescription = "содержимое недоступно, известны только метаданные: файл «report.pdf», тип application/pdf, размер 1,2 МБ"
+        };
+        var current = setup.AddMessage(10, Ivan, null, 0, media: document);
+        current.Caption = "Альфа, что в отчёте?";
+
+        await setup.RunAsync(current, Ivan);
+
+        var text = LastUserText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains("[файл: содержимое недоступно, известны только метаданные: файл «report.pdf», тип application/pdf, размер 1,2 МБ]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("не поддерживается", text, StringComparison.Ordinal);
+        Assert.Empty(setup.Preparer.Requested);
+    }
+
+    [Fact]
+    public async Task LlmFailure_RefundsQuotaAndReportsError()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.ErrorResponse(HttpStatusCode.InternalServerError, "engine is dead"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(1, setup.Limits.Consumed);
+        Assert.Equal(1, setup.Limits.Refunded);
+        var error = Assert.Single(setup.Telegram.Sent);
+        Assert.Contains("engine is dead", error.Text, StringComparison.Ordinal);
+        Assert.Equal(10, error.ReplyToMessageId);
+    }
+
+    [Fact]
+    public async Task Shutdown_ThrowsImmediatelyWithoutFallbacksAndRefunds()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("never"));
+        setup.Llm.Hang = true;
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+        using var stopping = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => setup.RunUntilCancelledAsync(current, Ivan, stopping.Token));
+
+        Assert.Empty(setup.Telegram.Calls);
+        Assert.Equal(1, setup.Limits.Refunded);
+    }
+
+    [Fact]
+    public async Task DeletedReplyTarget_DropsAnswerSilentlyAndRefunds()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Дорогой ответ"));
+        setup.Telegram.Fail = static _ => "Bad Request: message to be replied not found";
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Single(setup.Telegram.Calls);
+        Assert.Equal(1, setup.Limits.Refunded);
+    }
+
+    [Fact]
+    public async Task Request_HasStableSystemPromptAndTimeAtTheEnd()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Привет"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, который час?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        using var document = JsonDocument.Parse(Assert.Single(setup.Llm.Requests));
+        var root = document.RootElement;
+        // MaxOutputTokens больше не задаётся - сервер работает на своих умолчаниях
+        Assert.False(root.TryGetProperty("max_completion_tokens", out _));
+        var messages = root.GetProperty("messages");
+        Assert.DoesNotContain("2026-12-04", messages[0].GetProperty("content").GetString(), StringComparison.Ordinal);
+        Assert.EndsWith("[Текущие дата и время по UTC: 2026-12-04 10:15]", messages[messages.GetArrayLength() - 1].GetProperty("content").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ReplyThread_BringsBackItsEarlierMessages()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Горы"));
+        setup.Storage.ContextWindow = 5;
+        setup.AddMessage(5, Ivan, "Начало ветки: куда едем в отпуск?", -60);
+        setup.AddMessage(6, Maria, "Предлагаю горы", -59, replyTo: 5, threadId: 5);
+        for (var i = 0; i < 10; i++)
+        {
+            setup.AddMessage(30 + i, Maria, $"Офтоп номер {i}", -30 + i);
+        }
+
+        var current = setup.AddMessage(50, Ivan, "Альфа, так куда в итоге?", 0, replyTo: 6, threadId: 5);
+
+        await setup.RunAsync(current, Ivan, threadId: 5);
+
+        var conversation = AllText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains(ChatTranscriptFormat.ThreadStartNote, conversation, StringComparison.Ordinal);
+        Assert.Contains("Начало ветки: куда едем в отпуск?", conversation, StringComparison.Ordinal);
+        Assert.Contains("Предлагаю горы", conversation, StringComparison.Ordinal);
+        Assert.Contains(ChatTranscriptFormat.ThreadGapNote, conversation, StringComparison.Ordinal);
+        Assert.DoesNotContain("Офтоп номер 0", conversation, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LimitExceeded_EphemeralNoticeStaysInHistoryAsServiceNote()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Отвечаю Марии"));
+        setup.Limits.Allowed = false;
+        var first = setup.AddMessage(10, Ivan, "Альфа, ещё вопрос", -2);
+
+        await setup.RunAsync(first, Ivan);
+
+        var notice = Assert.Single(setup.Telegram.Calls);
+        Assert.Equal("sendPhoto", notice.Method);
+        Assert.Equal(10, notice.ReplyToMessageId);
+        Assert.Empty(setup.Llm.Requests);
+        var stored = Assert.Single(setup.Storage.History, static x => x.IsEphemeral);
+        Assert.Equal(Ivan.Id, stored.EphemeralReceiverUserId);
+
+        setup.Limits.Allowed = true;
+        stored.Date = Now.AddMinutes(-1);
+        var second = setup.AddMessage(11, Maria, "Альфа, а мне?", 0);
+        await setup.RunAsync(second, Maria);
+
+        using var document = JsonDocument.Parse(Assert.Single(setup.Llm.Requests));
+        var roles = document.RootElement.GetProperty("messages").EnumerateArray().Select(static x => x.GetProperty("role").GetString()).ToArray();
+        Assert.Equal(["system", "user"], roles);
+        var text = LastUserText(setup.Llm.Requests[0]);
+        Assert.Contains("скрытое служебное сообщение бота, его видел только Иван (@ivan), остальные участники - нет: «❌ Превышен лимит сообщений»", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("#0 ", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task QuotedMessages_AreLimited()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Ок"));
+        for (var i = 0; i < 100; i++)
+        {
+            setup.AddMessage(1000 + i, Maria, $"Ответ на старое {i}", -100 + i, replyTo: 100 + i);
+        }
+
+        var current = setup.AddMessage(5000, Ivan, "Альфа, что тут было?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        var requested = Assert.Single(setup.Storage.SelectedMessageIds);
+        Assert.Equal(40, requested.Length);
+        // Берутся цели самых свежих реплаев
+        Assert.Contains(199, requested);
+        Assert.DoesNotContain(100, requested);
+    }
+
+    [Fact]
+    public async Task HugeVideo_IsNotDownloadedButThumbnailIsShown()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Вижу превью"));
+        var huge = Media(DbMediaKind.Video, "v-huge", 30 * MegaByte);
+        huge.ThumbnailFileId = "thumb";
+        var noThumbnail = Media(DbMediaKind.Video, "v-huge-2", 30 * MegaByte);
+        var current = setup.AddMessage(10, Ivan, null, 0, media: huge);
+        current.Caption = "Альфа, что на видео?";
+        var replied = setup.AddMessage(9, Maria, null, -1, media: noThumbnail);
+        setup.Preparer.Prepared["thumb"] = PreparedMedia.ThumbnailImage([7, 8, 9], "image/jpeg");
+
+        await setup.RunAsync(current, Ivan, replyTo: replied);
+
+        // Основной файл не качался вовсе: подготовщик получил вложение только с превью
+        var requested = Assert.Single(setup.Preparer.Requested);
+        Assert.Null(requested.DownloadFileId);
+        Assert.Equal("thumb", requested.ThumbnailFileId);
+        var text = LastUserText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains("только один статический кадр-превью", text, StringComparison.Ordinal);
+    }
+
+    private static DbChatMessageMedia Media(DbMediaKind kind, string fileId, long? fileSize = 1024)
+    {
+        return new()
+        {
+            Order = 1,
+            Kind = kind,
+            FileUniqueId = fileId,
+            DownloadFileId = fileId,
+            FileSize = fileSize,
+            IsAnimated = kind is DbMediaKind.Video or DbMediaKind.Animation,
+            Status = DbMediaRecognitionStatus.Pending
+        };
+    }
+
+    private static string LastUserText(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        var messages = document.RootElement.GetProperty("messages");
+        var last = messages[messages.GetArrayLength() - 1].GetProperty("content");
+        return last.ValueKind is JsonValueKind.String
+            ? last.GetString()!
+            : string.Concat(last.EnumerateArray().Where(static x => x.GetProperty("type").GetString() == "text").Select(static x => x.GetProperty("text").GetString()));
+    }
+
+    private static string AllText(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        return string.Join(
+            Environment.NewLine,
+            document.RootElement.GetProperty("messages").EnumerateArray().Select(static x => x.GetProperty("content").ValueKind is JsonValueKind.String
+                ? x.GetProperty("content").GetString()
+                : x.GetProperty("content").GetRawText()));
+    }
+
+    private sealed class Setup : IDisposable
+    {
+        private readonly MultimodalChatClient _multimodal;
+        private readonly IChatClient _pipeline;
+
+        public Setup(Func<int, string, HttpResponseMessage?> respond)
+        {
+            Llm = new(respond);
+            _multimodal = new(Llm.CreateChatClient(), false);
+            _pipeline = _multimodal
+                .AsBuilder()
+                .UseFunctionInvocation()
+                .Build();
+            var pipeline = _pipeline;
+            var delivery = new LlmResponseDelivery(
+                Telegram.CreateClient(),
+                new PassThroughConverter(),
+                Storage,
+                NullLogger<LlmResponseDelivery>.Instance,
+                TimeSpan.Zero);
+            var capabilities = LlmCapabilitiesConfiguration.Convert(new LlmCapabilitiesOptions
+            {
+                Image = true,
+                Video = true
+            });
+            Handler = new(
+                new("Альфа", "Не удалось получить ответ"),
+                new FixedTimeProvider(Now),
+                pipeline,
+                capabilities,
+                AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
+                Preparer,
+                new FakeGroupTracker(),
+                new FakeSystemPrompts(),
+                Storage,
+                new FakeTools(),
+                Typing,
+                Limits,
+                delivery,
+                NullLogger<DefaultLlmChatHandler>.Instance);
+        }
+
+        public FakeLlmServer Llm { get; }
+
+        public FakeTelegramApi Telegram { get; } = new();
+
+        public FakeMessageStorage Storage { get; } = new();
+
+        public FakeLimits Limits { get; } = new();
+
+        public FakePreparer Preparer { get; } = new();
+
+        public FakeTyping Typing { get; } = new();
+
+        public DefaultLlmChatHandler Handler { get; }
+
+        public void Dispose()
+        {
+            _pipeline.Dispose();
+            _multimodal.Dispose();
+            Llm.Dispose();
+            Telegram.Dispose();
+        }
+
+        public DbChatMessage AddMessage(int messageId, User from, string? text, int minutes, int? replyTo = null, int? threadId = null, DbChatMessageMedia? media = null)
+        {
+            var row = new DbChatMessage(
+                messageId,
+                ChatId,
+                threadId,
+                replyTo,
+                null,
+                Now.AddMinutes(minutes),
+                from.Id,
+                from.Username,
+                from.FirstName,
+                from.LastName,
+                text,
+                null,
+                false,
+                null,
+                DbCustomPromptScope.None,
+                null);
+            if (media is not null)
+            {
+                row.Media.Add(media);
+            }
+
+            Storage.History.Add(row);
+            return row;
+        }
+
+        public Task RunAsync(DbChatMessage row, User from, DbChatMessage? replyTo = null, int? threadId = null)
+        {
+            return RunCoreAsync(row, from, replyTo, threadId, TestContext.Current.CancellationToken);
+        }
+
+        /// <summary>
+        ///     Запуск с отдельным токеном - как у фонового сервиса, который останавливают.
+        /// </summary>
+        public Task RunUntilCancelledAsync(DbChatMessage row, User from, CancellationToken stoppingToken)
+        {
+            return RunCoreAsync(row, from, null, null, stoppingToken);
+        }
+
+        private Task RunCoreAsync(DbChatMessage row, User from, DbChatMessage? replyTo, int? threadId, CancellationToken cancellationToken)
+        {
+            var message = ToMessage(row, from);
+            message.MessageThreadId = threadId;
+            if (replyTo is not null)
+            {
+                message.ReplyToMessage = ToMessage(replyTo, replyTo.FromUserId == Maria.Id ? Maria : Ivan);
+            }
+
+            var command = new ChatWithLlmCommand(message, UpdateType.Message, Self, message.Text ?? message.Caption);
+            return Handler.HandleCommandAsync(command, cancellationToken);
+        }
+
+        private static Message ToMessage(DbChatMessage row, User from)
+        {
+            return new()
+            {
+                Id = row.MessageId,
+                Date = row.Date,
+                Chat = new()
+                {
+                    Id = ChatId,
+                    Type = ChatType.Supergroup,
+                    Title = "Test"
+                },
+                From = from,
+                Text = row.Text,
+                Caption = row.Caption
+            };
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTime now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow()
+        {
+            return new(now, TimeSpan.Zero);
+        }
+    }
+
+    private sealed class PassThroughConverter : ITelegramMarkdownConverter
+    {
+        public string[] ConvertToPartedTelegramMarkdown(string normalMarkdown, int partLengthLimit)
+        {
+            return [normalMarkdown];
+        }
+
+        public string ConvertToSolidTelegramMarkdown(string normalMarkdown)
+        {
+            return normalMarkdown;
+        }
+    }
+}
