@@ -163,6 +163,16 @@ public partial class _20261204100736_AuditFixes : Migration
     /// <inheritdoc />
     protected override void Down(MigrationBuilder migrationBuilder)
     {
+        // Код до этой миграции знает только картинки, стикеры, гифки и видео: вложение любого
+        // из видов, появившихся вместе с ней, он не прочитает и упадёт на загрузке истории.
+        // Такие вложения становятся вложениями неизвестного вида - их описания остаются на месте
+        migrationBuilder.Sql(
+            """
+            UPDATE "ChatMessageMedia"
+            SET "Kind" = 'Unknown'
+            WHERE "Kind" IN ('Audio', 'Voice', 'Document', 'Poll', 'Location', 'Contact', 'Other');
+            """);
+
         // Ключ кэша снова станет одним FileUniqueId - у разных чатов он может совпадать
         migrationBuilder.Sql("""DELETE FROM "MediaDescriptions";""");
 

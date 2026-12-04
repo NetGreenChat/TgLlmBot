@@ -1,4 +1,6 @@
+using System.ClientModel.Primitives;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -12,6 +14,7 @@ using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Multimodal;
 using TgLlmBot.Services.Media;
+using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.Markdown;
 using TgLlmBot.Tests.Llm.Fakes;
 
@@ -75,6 +78,26 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task ReplyToPictureStillInHistory_HistoryPointsToItsMediaPart()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("На картинке кот"));
+        var replied = setup.AddMessage(9, Maria, null, -2, media: Media(DbMediaKind.Photo, "p1"));
+        replied.Caption = "Смотри, кот";
+        var current = setup.AddMessage(10, Ivan, "Альфа, что на картинке?", 0, replyTo: 9);
+        setup.Preparer.Prepared["p1"] = PreparedMedia.Image([1, 2, 3], "image/png");
+
+        await setup.RunAsync(current, Ivan, replyTo: replied);
+
+        // Картинка ещё не описана, но уже приложена к запросу: и в истории, и в строке реплая на
+        // неё ссылается медиа-часть, а не статус «описание ещё готовится»
+        var text = LastUserText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains("image_url", setup.Llm.Requests[0], StringComparison.Ordinal);
+        Assert.Contains("#9 | 2026-12-04 10:13 | Мария (@masha)" + Environment.NewLine + "[картинка - это медиа-часть 1 этого запроса, смотри её сам]", text, StringComparison.Ordinal);
+        Assert.Equal(2, AllIndexes(text, "[картинка - это медиа-часть 1 этого запроса, смотри её сам]").Count);
+        Assert.DoesNotContain("Описание ещё готовится", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RejectedOnlyAttachment_IsDescribedWithText()
     {
         using var setup = new Setup((index, _) => index == 0
@@ -92,6 +115,70 @@ public class DefaultLlmChatHandlerTests
         Assert.DoesNotContain("video_url", setup.Llm.Requests[1], StringComparison.Ordinal);
         Assert.Contains("[видео: Кот прыгает на стол]", LastUserText(setup.Llm.Requests[1]), StringComparison.Ordinal);
         Assert.Single(setup.Telegram.Sent);
+    }
+
+    [Fact]
+    public async Task RequestTooLarge_DropsVideoWithoutCallingItBroken()
+    {
+        using var setup = new Setup((index, _) => index == 0
+            ? FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "Failed to buffer the request body: length limit exceeded")
+            : FakeLlmServer.TextResponse("Видео пока не разглядел"));
+        var current = setup.AddMessage(10, Ivan, null, 0, media: Media(DbMediaKind.Video, "v1"));
+        current.Caption = "Альфа, что на видео?";
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile([4, 5, 6], "video/webm");
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        var retry = setup.Llm.Requests[1];
+        Assert.DoesNotContain("video_url", retry, StringComparison.Ordinal);
+        // Видео исправно, просто запрос с ним не влез: оно описано как не приложенное, а не как сломанное
+        var text = LastUserText(retry);
+        Assert.DoesNotContain("не смог открыть", text, StringComparison.Ordinal);
+        Assert.Contains("[видео: Описание ещё готовится, разглядеть не успели.]", text, StringComparison.Ordinal);
+        Assert.Equal("Видео пока не разглядел", Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task HugeToolResult_DoesNotPushRequestWithVideoOverServerLimit()
+    {
+        // Лимит тела vLLM: 32 МиБ. Видео занимает весь бюджет вложений, инструмент отдаёт 11 млн символов
+        const int serverLimit = 33_554_432;
+        var sizes = new List<int>();
+        var hugeResult = new string('x', 11_000_000);
+        using var setup = new Setup(
+            (_, body) =>
+            {
+                var size = Encoding.UTF8.GetByteCount(body);
+                lock (sizes)
+                {
+                    sizes.Add(size);
+                }
+
+                if (size > serverLimit)
+                {
+                    return FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "Failed to buffer the request body: length limit exceeded");
+                }
+
+                return body.Contains("\"role\":\"tool\"", StringComparison.Ordinal)
+                    ? FakeLlmServer.TextResponse("На видео кот, а модель - тестовая")
+                    : FakeLlmServer.ToolCallResponse("get_model_info");
+            },
+            modelInfoTool: AIFunctionFactory.Create(() => hugeResult, "get_model_info", "Модель"));
+        var video = Media(DbMediaKind.Video, "v1", 17 * MegaByte);
+        var current = setup.AddMessage(10, Ivan, null, 0, media: video);
+        current.Caption = "Альфа, что на видео и какая у тебя модель?";
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile(new byte[17 * MegaByte], "video/mp4");
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, sizes.Count);
+        Assert.All(sizes, static size => Assert.True(size < serverLimit, $"request body {size} bytes"));
+        // Второй раунд: видео на месте, результат инструмента обрезан с пометкой
+        var second = setup.Llm.Requests[1];
+        Assert.Contains("video_url", second, StringComparison.Ordinal);
+        Assert.Contains("[Результат инструмента обрезан", second, StringComparison.Ordinal);
+        Assert.Equal("На видео кот, а модель - тестовая", Assert.Single(setup.Telegram.Sent).Text);
     }
 
     [Fact]
@@ -133,6 +220,46 @@ public class DefaultLlmChatHandlerTests
         var error = Assert.Single(setup.Telegram.Sent);
         Assert.Contains("engine is dead", error.Text, StringComparison.Ordinal);
         Assert.Equal(10, error.ReplyToMessageId);
+    }
+
+    [Fact]
+    public async Task HttpRequestTimeout_AnswersWithTimeoutMessage()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("never"), TimeSpan.FromMilliseconds(300));
+        setup.Llm.Hang = true;
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        // Таймаут одного HTTP-запроса - тоже таймаут: понятный ответ, а не текст исключения клиента
+        var sent = Assert.Single(setup.Telegram.Sent);
+        Assert.StartsWith("⏱ Не дождался ответа от модели", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("timeout", sent.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(10, sent.ReplyToMessageId);
+        Assert.Equal(1, setup.Limits.Refunded);
+    }
+
+    [Fact]
+    public async Task HttpRequestTimeoutAfterFailedAttempt_AnswersWithTimeoutMessage()
+    {
+        // Первая попытка - ошибка соединения, повтор - таймаут: политика повторов отдаёт обе
+        // ошибки вместе, в AggregateException
+        using var setup = new Setup(
+            static (index, _) => index == 0
+                ? throw new HttpRequestException("Connection refused (192.168.1.20:8000)")
+                : FakeLlmServer.TextResponse("never"),
+            TimeSpan.FromMilliseconds(300),
+            new LlmRetryPolicy(1, TimeSpan.FromMilliseconds(10), null));
+        setup.Llm.HangOn = static index => index == 1;
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        var sent = Assert.Single(setup.Telegram.Sent);
+        Assert.StartsWith("⏱ Не дождался ответа от модели", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.168.1.20", sent.Text, StringComparison.Ordinal);
+        Assert.Equal(1, setup.Limits.Refunded);
     }
 
     [Fact]
@@ -204,6 +331,38 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task DenseReplyThread_BringsBackMessagesThatFellOutOfTheWindow()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Решили ехать на Алтай"));
+        setup.Storage.ContextWindow = 40;
+        setup.AddMessage(5, Ivan, "Корень ветки: куда едем в отпуск?", -600);
+        DbChatMessage? last = null;
+        for (var i = 0; i < 100; i++)
+        {
+            last = setup.AddMessage(100 + i, i % 2 == 0 ? Maria : Ivan, $"Ветка-{100 + i}", -300 + i, replyTo: 99 + i, threadId: 5);
+        }
+
+        var current = setup.AddMessage(300, Ivan, "Альфа, что решили?", 0, replyTo: 199, threadId: 5);
+
+        await setup.RunAsync(current, Ivan, replyTo: last, threadId: 5);
+
+        // Окно истории - сообщения 160..199, все из ветки. Догружаются корень и сообщения ветки,
+        // выпавшие из окна прямо перед ним, - а не то, что модель и так видит
+        var conversation = AllText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains(ChatTranscriptFormat.ThreadStartNote, conversation, StringComparison.Ordinal);
+        Assert.Contains("Корень ветки: куда едем в отпуск?", conversation, StringComparison.Ordinal);
+        Assert.Contains("#130 | ", conversation, StringComparison.Ordinal);
+        Assert.Contains("#159 | ", conversation, StringComparison.Ordinal);
+        Assert.DoesNotContain("#129 | ", conversation, StringComparison.Ordinal);
+        Assert.Contains(ChatTranscriptFormat.ThreadGapNote, conversation, StringComparison.Ordinal);
+        Assert.Single(AllIndexes(conversation, "#160 | "));
+        Assert.Single(AllIndexes(conversation, "#199 | "));
+        // Ранние сообщения ветки идут до пометки о разрыве, окно истории - после
+        Assert.True(conversation.IndexOf("#159 | ", StringComparison.Ordinal) < conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal));
+        Assert.True(conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal) < conversation.IndexOf("#160 | ", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task LimitExceeded_EphemeralNoticeStaysInHistoryAsServiceNote()
     {
         using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Отвечаю Марии"));
@@ -228,7 +387,11 @@ public class DefaultLlmChatHandlerTests
         var roles = document.RootElement.GetProperty("messages").EnumerateArray().Select(static x => x.GetProperty("role").GetString()).ToArray();
         Assert.Equal(["system", "user"], roles);
         var text = LastUserText(setup.Llm.Requests[0]);
-        Assert.Contains("скрытое служебное сообщение бота, его видел только Иван (@ivan), остальные участники - нет: «❌ Превышен лимит сообщений»", text, StringComparison.Ordinal);
+        // Бот видит и картинку, которую показал вместе с отказом: её описание известно заранее
+        Assert.Contains(
+            "скрытое служебное сообщение бота, его видел только Иван (@ivan), остальные участники - нет: «❌ Превышен лимит сообщений»; к нему приложено вложение - картинка: " + EmbeddedResources.Stop.Description + "]",
+            text,
+            StringComparison.Ordinal);
         Assert.DoesNotContain("#0 ", text, StringComparison.Ordinal);
     }
 
@@ -298,6 +461,19 @@ public class DefaultLlmChatHandlerTests
             : string.Concat(last.EnumerateArray().Where(static x => x.GetProperty("type").GetString() == "text").Select(static x => x.GetProperty("text").GetString()));
     }
 
+    private static List<int> AllIndexes(string text, string value)
+    {
+        var result = new List<int>();
+        var index = text.IndexOf(value, StringComparison.Ordinal);
+        while (index >= 0)
+        {
+            result.Add(index);
+            index = text.IndexOf(value, index + value.Length, StringComparison.Ordinal);
+        }
+
+        return result;
+    }
+
     private static string AllText(string body)
     {
         using var document = JsonDocument.Parse(body);
@@ -313,13 +489,23 @@ public class DefaultLlmChatHandlerTests
         private readonly MultimodalChatClient _multimodal;
         private readonly IChatClient _pipeline;
 
-        public Setup(Func<int, string, HttpResponseMessage?> respond)
+        /// <param name="respond">Ответы сервера модели по номеру запроса и его телу.</param>
+        /// <param name="networkTimeout">Таймаут одного HTTP-запроса к модели.</param>
+        /// <param name="retryPolicy">Политика повторов клиента модели; по умолчанию без повторов.</param>
+        /// <param name="modelInfoTool">Инструмент <c>get_model_info</c>.</param>
+        public Setup(
+            Func<int, string, HttpResponseMessage?> respond,
+            TimeSpan? networkTimeout = null,
+            PipelinePolicy? retryPolicy = null,
+            AIFunction? modelInfoTool = null)
         {
             Llm = new(respond);
-            _multimodal = new(Llm.CreateChatClient(), false);
+            _multimodal = new(Llm.CreateClient(networkTimeout, retryPolicy).GetChatClient(FakeLlmServer.Model).AsIChatClient(), false);
+            // Как в Program.cs: вызовы инструментов идут через LlmToolInvoker
+            var toolInvoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), NullLogger<LlmToolInvoker>.Instance);
             _pipeline = _multimodal
                 .AsBuilder()
-                .UseFunctionInvocation()
+                .UseFunctionInvocation(configure: functionInvocation => functionInvocation.FunctionInvoker = toolInvoker.InvokeAsync)
                 .Build();
             var pipeline = _pipeline;
             var delivery = new LlmResponseDelivery(
@@ -338,7 +524,7 @@ public class DefaultLlmChatHandlerTests
                 new FixedTimeProvider(Now),
                 pipeline,
                 capabilities,
-                AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
+                modelInfoTool ?? AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
                 Preparer,
                 new FakeGroupTracker(),
                 new FakeSystemPrompts(),

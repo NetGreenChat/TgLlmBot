@@ -40,5 +40,9 @@ public class LlmChatSystemPromptTests
         // Ранние сообщения ветки
         Assert.Contains("[Ниже - более ранние сообщения ветки реплаев", prompt, StringComparison.Ordinal);
         Assert.Contains(ChatTranscriptFormat.NoCustomPromptNote, prompt, StringComparison.Ordinal);
+        // Вложения собственных сообщений бота
+        Assert.Contains(ChatTranscriptFormat.BotAttachmentsNotePrefix + "вложение - ...]", prompt, StringComparison.Ordinal);
+        // Медиа-части в истории
+        Assert.Contains("и в новом сообщении, и в истории - в строке написано «это медиа-часть N этого запроса»", prompt, StringComparison.Ordinal);
     }
 }

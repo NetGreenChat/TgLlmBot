@@ -28,7 +28,7 @@ public class ChatTranscriptBuilderTests
         var single = Assert.Single(turns);
         Assert.Equal(ChatRole.User, single.Role);
         var text = single.Text;
-        Assert.Contains("[2026-12-04 10:00 | скрытое служебное сообщение бота, его видел только Иван (@иван), остальные участники - нет: «❌ Превышен лимит сообщений»]", text, StringComparison.Ordinal);
+        Assert.Contains("[2026-12-04 10:00 | скрытое служебное сообщение бота, его видел только Иван (@иван), остальные участники - нет: «❌ Превышен лимит сообщений»; к нему приложено вложение - картинка: ", text, StringComparison.Ordinal);
         Assert.DoesNotContain("#0", text, StringComparison.Ordinal);
         // Стоит сразу за сообщением, из-за которого его показали, и до следующего сообщения
         var request = text.IndexOf("Альфа, привет", StringComparison.Ordinal);
@@ -239,7 +239,118 @@ public class ChatTranscriptBuilderTests
         Assert.Equal("Сейчас 10:15 по UTC.", ChatTranscriptFormat.StripLeakedMarkup(answer));
     }
 
-    private static ChatMessage[] Build(DbChatMessage[] history, DbChatMessage[]? thread = null, DateTimeOffset? now = null)
+    [Fact]
+    public void StripLeakedMarkup_RemovesEchoedBotAttachmentsNote()
+    {
+        var answer = ChatTranscriptFormat.FormatBotAttachmentsNote(["картинка: Мем"]) + "\nДержи мем.";
+
+        Assert.Equal("Держи мем.", ChatTranscriptFormat.StripLeakedMarkup(answer));
+    }
+
+    [Fact]
+    public void BuildConversation_PointsHistoryAttachmentToItsMediaPart()
+    {
+        // Мария прислала картинку, Иван отвечает на неё: картинка уехала в запрос медиа-частью 1,
+        // а само сообщение Марии ещё в окне истории
+        var picture = User(10, Maria, "Мария", null, 0);
+        picture.Media.Add(Photo("p1", DbMediaRecognitionStatus.Pending));
+        var album = User(11, Maria, "Мария", null, 1);
+        album.MediaGroupId = "album";
+        album.Media.Add(Photo("p2", DbMediaRecognitionStatus.Ready, "Закат над морем"));
+        var albumSecond = User(12, Maria, "Мария", null, 1);
+        albumSecond.MediaGroupId = "album";
+        albumSecond.Media.Add(Photo("p3", DbMediaRecognitionStatus.Pending));
+        DbChatMessage[] history = [picture, album, albumSecond];
+
+        var text = Assert.Single(Build(history, embedded: [new(10, 1, 1, false), new(12, 1, 2, true)])).Text;
+
+        Assert.Contains("#10 | 2026-12-04 10:00 | Мария (@мария)" + Environment.NewLine + "[картинка - это медиа-часть 1 этого запроса, смотри её сам]", text, StringComparison.Ordinal);
+        // В альбоме ссылка стоит только у той части, что приложена к запросу
+        Assert.Contains("[картинка 1 из 2: Закат над морем]", text, StringComparison.Ordinal);
+        Assert.Contains("[картинка 2 из 2 - медиа-часть 2 этого запроса: только один статический кадр-превью, само движение показать не получилось]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Описание ещё готовится", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildConversation_DescribesBotAttachmentsInNoteBeforeItsReply()
+    {
+        var denied = Bot(21, "❌ Только администраторы могут менять лимиты", 1, 20);
+        denied.Media.Add(Photo("no", DbMediaRecognitionStatus.Ready, "Мем: Багз Банни крупным планом, внизу надпись «no» — категоричный отказ."));
+        var sticker = Bot(23, string.Empty, 3, 22);
+        sticker.Media.Add(Photo("alz", DbMediaRecognitionStatus.Ready, "Мем: аниме-девушка хитро улыбается."));
+        DbChatMessage[] history =
+        [
+            User(20, Ivan, "Иван", "!limit 5", 0),
+            denied,
+            User(22, Maria, "Мария", "!sticker alz", 2),
+            sticker
+        ];
+
+        var turns = Build(history);
+
+        Assert.Equal(
+            [ChatRole.User, ChatRole.Assistant, ChatRole.User, ChatRole.Assistant, ChatRole.User],
+            turns.Select(static x => x.Role));
+        // Вложение описано пометкой в конце user-блока, прямо перед репликой, к которой относится
+        Assert.EndsWith(
+            Environment.NewLine + Environment.NewLine + "[К следующему ответу ты приложил вложение - картинка: Мем: Багз Банни крупным планом, внизу надпись «no» — категоричный отказ.]",
+            turns[0].Text,
+            StringComparison.Ordinal);
+        Assert.EndsWith("[К следующему ответу ты приложил вложение - картинка: Мем: аниме-девушка хитро улыбается.]", turns[2].Text, StringComparison.Ordinal);
+        // В самих репликах бота служебных строк нет
+        Assert.Equal("❌ Только администраторы могут менять лимиты", turns[1].Text);
+        Assert.Equal("[вложение без текста]", turns[3].Text);
+        Assert.DoesNotContain("Мем", turns[1].Text + turns[3].Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildConversation_EphemeralNoteMentionsItsPicture()
+    {
+        var notice = Ephemeral("❌ Превышен лимит сообщений", 0, Ivan, replyTo: 10);
+        var picture = Assert.Single(notice.Media);
+        picture.Status = DbMediaRecognitionStatus.Ready;
+        picture.ShortDescription = "Мем: котёнок в крупе и надпись «ГОРШОЧЕК НЕ ВАРИ».";
+        DbChatMessage[] history = [User(10, Ivan, "Иван", "Альфа, привет", 0), notice];
+
+        var text = Assert.Single(Build(history)).Text;
+
+        Assert.Contains(
+            "[2026-12-04 10:00 | скрытое служебное сообщение бота, его видел только Иван (@иван), остальные участники - нет: «❌ Превышен лимит сообщений»; к нему приложено вложение - картинка: Мем: котёнок в крупе и надпись «ГОРШОЧЕК НЕ ВАРИ».]",
+            text,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildConversation_PointsBotAttachmentToItsMediaPart()
+    {
+        // Ответ реплаем на картинку бота: она приложена к запросу, и пометка ссылается на медиа-часть
+        var sticker = Bot(31, string.Empty, 1, 30);
+        sticker.Media.Add(Photo("hands", DbMediaRecognitionStatus.Pending));
+        DbChatMessage[] history = [User(30, Ivan, "Иван", "!sticker hands", 0), sticker];
+
+        var turns = Build(history, embedded: [new(31, 1, 1, false)]);
+
+        Assert.EndsWith("[К следующему ответу ты приложил вложение - картинка - это медиа-часть 1 этого запроса, смотри её сам]", turns[0].Text, StringComparison.Ordinal);
+    }
+
+    private static DbChatMessageMedia Photo(string fileId, DbMediaRecognitionStatus status, string? description = null)
+    {
+        return new()
+        {
+            Order = 1,
+            Kind = DbMediaKind.Photo,
+            FileUniqueId = fileId,
+            DownloadFileId = fileId,
+            Status = status,
+            ShortDescription = description
+        };
+    }
+
+    private static ChatMessage[] Build(
+        DbChatMessage[] history,
+        DbChatMessage[]? thread = null,
+        DateTimeOffset? now = null,
+        EmbeddedMediaReference[]? embedded = null)
     {
         var authors = ChatAuthorDirectory.FromMessages(history.Concat(thread ?? []));
         var request = new ChatConversationRequest(
@@ -250,6 +361,7 @@ public class ChatTranscriptBuilderTests
             authors,
             "#999 | 2026-12-04 10:15 | Иван (@иван)\nАльфа, что тут было?",
             [],
+            embedded ?? [],
             now ?? Now);
         return ChatTranscriptBuilder.BuildConversation(request);
     }

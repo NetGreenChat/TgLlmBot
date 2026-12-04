@@ -17,10 +17,10 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
     ///     Доступные стикеры: название - картинка. Название сравнивается с аргументом команды
     ///     целиком и без учёта регистра: по подстроке <c>!sticker balzac</c> находил <c>alz</c>.
     /// </summary>
-    private static readonly FrozenDictionary<string, StickerImage> Stickers = new Dictionary<string, StickerImage>(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenDictionary<string, EmbeddedImage> Stickers = new Dictionary<string, EmbeddedImage>(StringComparer.OrdinalIgnoreCase)
     {
-        ["alz"] = new(EmbeddedResources.AlzJpg, "alz.jpg"),
-        ["hands"] = new(EmbeddedResources.HandsJpg, "hands.jpg")
+        ["alz"] = EmbeddedResources.Alz,
+        ["hands"] = EmbeddedResources.Hands
     }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     private readonly ITelegramCommandResponder _responder;
@@ -63,14 +63,12 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
             return;
         }
 
+        // Что на картинке, бот знает и сам: описание уходит в историю сразу, без vision-модели
         await _responder.ReplyWithPhotoAsync(
             command.Message,
-            sticker.Content,
-            sticker.FileName,
+            sticker,
             null,
             ParseMode.None,
             cancellationToken);
     }
-
-    private sealed record StickerImage(byte[] Content, string FileName);
 }

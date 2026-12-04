@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.Commands.Shared.Replies;
+using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.SelfInformation;
 using TgLlmBot.Tests.Telegram.Fakes;
@@ -74,12 +75,36 @@ public sealed class TelegramCommandResponderTests : IDisposable
     {
         var request = TestMessages.Text("!chat_role x");
 
-        await _responder.ReplyWithPhotoAsync(request, EmbeddedResources.NoJpg, "no.jpg", "❌ нельзя", ParseMode.None, CancellationToken.None);
+        await _responder.ReplyWithPhotoAsync(request, EmbeddedResources.No, "❌ нельзя", ParseMode.None, CancellationToken.None);
 
         var call = Assert.Single(_api.CallsOf("sendPhoto"));
         Assert.Equal("❌ нельзя", FakeBotApi.GetString(call.Body, "caption"));
         var replyParameters = JsonNode.Parse(FakeBotApi.GetString(call.Body, "reply_parameters")!)!.AsObject();
         Assert.True(replyParameters["allow_sending_without_reply"]!.GetValue<bool>());
+        Assert.Single(_storage.Stored);
+    }
+
+    [Fact]
+    public async Task AccessDenied_StoresKnownDescriptionOfThePicture()
+    {
+        await _responder.ReplyAccessDeniedAsync(TestMessages.Text("!limit 5"), "❌ Только администраторы могут менять лимиты", CancellationToken.None);
+
+        // Что на картинке «нет», бот знает и сам: описание готово сразу, vision-модели делать нечего
+        var photo = Assert.Single(_storage.UpdatedMedia);
+        Assert.Equal(DbMediaKind.Photo, photo.Kind);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, photo.Status);
+        Assert.Equal(EmbeddedResources.No.Description, photo.ShortDescription);
+    }
+
+    [Fact]
+    public async Task PhotoDescriptionFailure_DoesNotBreakTheReply()
+    {
+        _storage.FailUpdateWith = new InvalidOperationException("db is down");
+
+        var response = await _responder.ReplyAccessDeniedAsync(TestMessages.Text("!limit 5"), "❌ нельзя", CancellationToken.None);
+
+        Assert.NotNull(response);
+        Assert.Single(_api.CallsOf("sendPhoto"));
         Assert.Single(_storage.Stored);
     }
 

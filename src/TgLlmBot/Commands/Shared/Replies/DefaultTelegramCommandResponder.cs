@@ -1,13 +1,14 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
+using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.SelfInformation;
 
 namespace TgLlmBot.Commands.Shared.Replies;
@@ -57,22 +58,20 @@ public sealed partial class DefaultTelegramCommandResponder : ITelegramCommandRe
 
     public async Task<Message> ReplyWithPhotoAsync(
         Message request,
-        byte[] photo,
-        string fileName,
+        EmbeddedImage photo,
         string? caption,
         ParseMode parseMode,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(photo);
-        ArgumentException.ThrowIfNullOrEmpty(fileName);
         cancellationToken.ThrowIfCancellationRequested();
         Message response;
-        await using (var stream = new MemoryStream(photo, false))
+        await using (var stream = photo.OpenRead())
         {
             response = await _bot.SendPhoto(
                 request.Chat,
-                new InputFileStream(stream, fileName),
+                new InputFileStream(stream, photo.FileName),
                 caption,
                 parseMode,
                 CreateReplyParameters(request),
@@ -80,7 +79,12 @@ public sealed partial class DefaultTelegramCommandResponder : ITelegramCommandRe
                 cancellationToken: cancellationToken);
         }
 
-        await StoreAsync(response, cancellationToken);
+        var stored = await StoreAsync(response, cancellationToken);
+        if (stored is not null)
+        {
+            await DescribePhotoAsync(stored, photo, cancellationToken);
+        }
+
         return response;
     }
 
@@ -103,12 +107,16 @@ public sealed partial class DefaultTelegramCommandResponder : ITelegramCommandRe
         return request.IsTopicMessage ? request.MessageThreadId : null;
     }
 
+    /// <summary>
+    ///     Сохраняет ответ в историю. Сбой - только в лог: ответ уже у пользователя.
+    /// </summary>
+    /// <returns>Сохранённая строка истории или <see langword="null" />, если сохранить не удалось.</returns>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    private async Task StoreAsync(Message response, CancellationToken cancellationToken)
+    private async Task<DbChatMessage?> StoreAsync(Message response, CancellationToken cancellationToken)
     {
         try
         {
-            await _storage.StoreMessageAsync(response, _self.GetSelf(), cancellationToken);
+            return await _storage.StoreMessageAsync(response, _self.GetSelf(), cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -117,6 +125,28 @@ public sealed partial class DefaultTelegramCommandResponder : ITelegramCommandRe
         catch (Exception ex)
         {
             Log.ReplyNotStored(_logger, response.Chat.Id, response.MessageId, ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Записывает в историю готовое описание встроенной картинки: в vision-модель она не пойдёт.
+    ///     Сбой - только в лог: тогда картинку опишет фоновое распознавание.
+    /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    private async Task DescribePhotoAsync(DbChatMessage stored, EmbeddedImage photo, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _storage.DescribeMediaAsync(stored, photo.Description, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.PhotoDescriptionNotStored(_logger, stored.ChatId, stored.MessageId, ex);
         }
     }
 
@@ -124,5 +154,8 @@ public sealed partial class DefaultTelegramCommandResponder : ITelegramCommandRe
     {
         [LoggerMessage(Level = LogLevel.Error, Message = "Command reply {MessageId} in chat {ChatId} was sent but not stored in history")]
         public static partial void ReplyNotStored(ILogger logger, long chatId, int messageId, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to store the known description of the photo in command reply {MessageId} in chat {ChatId}, it will be recognized in the background")]
+        public static partial void PhotoDescriptionNotStored(ILogger logger, long chatId, int messageId, Exception exception);
     }
 }

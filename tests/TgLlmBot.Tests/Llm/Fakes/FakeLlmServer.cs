@@ -30,6 +30,33 @@ internal sealed class FakeLlmServer : HttpMessageHandler
     public bool Hang { get; set; }
 
     /// <summary>
+    ///     На каких по счёту запросах (с нуля) сервер принимает запрос и молчит, пока его не отменят.
+    /// </summary>
+    public Func<int, bool>? HangOn { get; set; }
+
+    /// <summary>
+    ///     Ответ модели вызовом инструмента.
+    /// </summary>
+    public static HttpResponseMessage ToolCallResponse(string functionName, string arguments = "{}")
+    {
+        var call = new System.Text.Json.Nodes.JsonObject
+        {
+            ["id"] = "call_1",
+            ["type"] = "function",
+            ["function"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["name"] = functionName,
+                ["arguments"] = arguments
+            }
+        };
+        var json = $$"""{"id":"1","object":"chat.completion","created":1,"model":"{{Model}}","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{{call.ToJsonString()}}]},"finish_reason":"tool_calls"}]}""";
+        return new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+    }
+
+    /// <summary>
     ///     Ответ модели обычным текстом.
     /// </summary>
     public static HttpResponseMessage TextResponse(string text, string finishReason = "stop")
@@ -93,7 +120,7 @@ internal sealed class FakeLlmServer : HttpMessageHandler
             Requests.Add(body);
         }
 
-        if (Hang)
+        if (Hang || HangOn?.Invoke(index) == true)
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         }

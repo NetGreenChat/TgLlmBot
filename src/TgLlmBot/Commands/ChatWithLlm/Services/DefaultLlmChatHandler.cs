@@ -39,7 +39,8 @@ namespace TgLlmBot.Commands.ChatWithLlm.Services;
 ///     <para>
 ///         Всё время обработки ограничено: подготовка и запрос к модели вместе с вызовами
 ///         инструментов - одним дедлайном, доставка ответа - другим. Зависший сервер модели или
-///         инструмент не держит чат дольше этого.
+///         инструмент не держит чат дольше этого. Не уложились в дедлайн или в таймаут одного
+///         HTTP-запроса к модели - пользователь получает ответ о таймауте, а не текст исключения.
 ///     </para>
 /// </remarks>
 public partial class DefaultLlmChatHandler : ILlmChatHandler
@@ -184,9 +185,17 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
             throw new OperationCanceledException("The LLM request was aborted because the application is stopping.", ex, cancellationToken);
         }
-        catch (Exception ex) when (deadline.IsCancellationRequested)
+        catch (Exception ex) when (deadline.IsCancellationRequested || IsRequestTimeout(ex))
         {
-            Log.RequestTimedOut(_logger, ex, chatId);
+            if (deadline.IsCancellationRequested)
+            {
+                Log.RequestTimedOut(_logger, ex, chatId);
+            }
+            else
+            {
+                Log.LlmHttpRequestTimedOut(_logger, ex, chatId);
+            }
+
             if (!progress.Delivered)
             {
                 typing.Stop();
@@ -213,6 +222,26 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     }
 
     /// <summary>
+    ///     Отмена, которой не просили ни остановка приложения, ни дедлайн обработчика: так клиент
+    ///     модели сообщает, что один HTTP-запрос к ней не уложился в свой таймаут
+    ///     (<c>NetworkTimeout</c> клиента или <see cref="System.Net.Http.HttpClient.Timeout" />).
+    /// </summary>
+    /// <remarks>
+    ///     Если таймауту предшествовала неудачная попытка (сервер модели перезапускался), политика
+    ///     повторов отдаёт обе ошибки вместе - в <see cref="AggregateException" />. Таймаут не
+    ///     повторяется, поэтому в такой связке он всегда последний.
+    /// </remarks>
+    private static bool IsRequestTimeout(Exception exception)
+    {
+        return exception switch
+        {
+            OperationCanceledException or TimeoutException => true,
+            AggregateException aggregate => aggregate.Flatten().InnerExceptions.Any(static x => x is OperationCanceledException or TimeoutException),
+            _ => false
+        };
+    }
+
+    /// <summary>
     ///     Возвращает обращение в дневной лимит: ответа пользователь так и не получил.
     /// </summary>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -235,6 +264,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     (например, видео, которое он не смог декодировать), запрос повторяется без них -
     ///     сначала без видео, потом без вложений вовсе, - а вложения уходят текстовым описанием.
     /// </summary>
+    /// <remarks>
+    ///     Запрос, который просто не влез в лимит сервера модели (тело растёт с каждым раундом
+    ///     tool-loop'а), повторяется так же, но сами вложения при этом исправны: они описываются
+    ///     как не поместившиеся в запрос, а не как те, что сервер не смог открыть.
+    /// </remarks>
     private async Task<string> GenerateAnswerAsync(ChatWithLlmCommand command, LlmRequest request, CancellationToken cancellationToken)
     {
         var embedded = request.Embedded;
@@ -251,8 +285,16 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             {
                 var dropped = SelectMediaToDrop(embedded);
                 embedded = embedded.Except(dropped).ToList();
-                rejected.AddRange(dropped);
-                Log.EmbeddedMediaRejected(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                if (IsRequestTooLarge(ex))
+                {
+                    Log.EmbeddedMediaDroppedBySize(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+                else
+                {
+                    rejected.AddRange(dropped);
+                    Log.EmbeddedMediaRejected(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+
                 continue;
             }
 
@@ -273,6 +315,21 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     private static bool IsRejectedRequest(ClientResultException exception)
     {
         return exception.Status is 400 or 413 or 415 or 422;
+    }
+
+    /// <summary>
+    ///     Запрос не влез в лимиты сервера модели: по размеру тела (vLLM отвечает 400 «Failed to
+    ///     buffer the request body: length limit exceeded») или по длине контекста. Вложения тут
+    ///     ни при чём - они просто заняли место.
+    /// </summary>
+    private static bool IsRequestTooLarge(ClientResultException exception)
+    {
+        var message = exception.Message;
+        return exception.Status == 413
+               || message.Contains("length limit exceeded", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("too large", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum context length", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum model length", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -396,6 +453,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var currentMessageMedia = embedded
             .Select(static x => (AIContent) new AttachedMediaContent(x.Media))
             .ToArray();
+        // Сообщение, на которое отвечают, часто ещё в окне истории: там его вложения тоже
+        // ссылаются на свои медиа-части, а не на состояние описания
+        var embeddedReferences = embedded
+            .Select(static (x, i) => new EmbeddedMediaReference(x.Attachment.MessageId, x.Attachment.Media.Order, i + 1, IsStaticPreview(x)))
+            .ToArray();
         var conversation = ChatTranscriptBuilder.BuildConversation(new(
             request.ContextMessages,
             request.ThreadMessages,
@@ -404,6 +466,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             request.Authors,
             currentMessageBlock,
             currentMessageMedia,
+            embeddedReferences,
             _timeProvider.GetUtcNow()));
         var messages = new List<ChatMessage>(conversation.Length + 1)
         {
@@ -429,9 +492,17 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     истории уже не попали: корень ветки и самые свежие из остальных, в пределах бюджета.
     /// </summary>
     /// <remarks>
-    ///     В Telegram у всех сообщений цепочки реплаев общий <see cref="Message.MessageThreadId" /> -
-    ///     id её первого сообщения. Длинная цепочка быстро выходит за окно истории, и без её начала
-    ///     модель теряет нить разговора.
+    ///     <para>
+    ///         В Telegram у всех сообщений цепочки реплаев общий <see cref="Message.MessageThreadId" /> -
+    ///         id её первого сообщения. Длинная цепочка быстро выходит за окно истории, и без её начала
+    ///         модель теряет нить разговора.
+    ///     </para>
+    ///     <para>
+    ///         Ищутся сообщения ветки, отправленные раньше начала окна истории: окно - это все
+    ///         сообщения чата подряд, начиная с самого раннего в нём, и всё, что новее, модель и так
+    ///         видит. В оживлённой ветке её свежие сообщения целиком лежат в окне, и выборка по ним
+    ///         не дала бы ничего, кроме корня.
+    ///     </para>
     /// </remarks>
     private async Task<DbChatMessage[]> LoadThreadMessagesAsync(
         Message message,
@@ -450,7 +521,13 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             .Select(static x => x.MessageId)
             .Concat(currentMessageIds)
             .ToHashSet();
-        var rows = await _storage.SelectThreadMessagesAsync(chatId, threadId, message.MessageId, ThreadMessagesLimit, cancellationToken);
+        // Эфемерные сообщения (id 0) окно не определяют; пустое окно - история начинается с текущего сообщения
+        var windowStart = contextMessages
+            .Where(static x => !x.IsEphemeral)
+            .Select(static x => x.MessageId)
+            .DefaultIfEmpty(message.MessageId)
+            .Min();
+        var rows = await _storage.SelectThreadMessagesAsync(chatId, threadId, windowStart, ThreadMessagesLimit, cancellationToken);
         var candidates = rows
             .Where(x => !known.Contains(x.MessageId))
             .ToList();
@@ -831,9 +908,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         {
             if (ReferenceEquals(embedded[i].Attachment, attachment))
             {
-                // Вместо движущегося вложения модель видит только его статическое превью - пусть знает
-                var isStaticPreview = embedded[i].Media.IsThumbnailFallback && media.IsAnimated;
-                return ChatTranscriptFormat.FormatEmbeddedMediaLine(media, attachment.Order, count, i + 1, isStaticPreview);
+                return ChatTranscriptFormat.FormatEmbeddedMediaLine(media, attachment.Order, count, i + 1, IsStaticPreview(embedded[i]));
             }
         }
 
@@ -841,6 +916,14 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             ? ChatTranscriptFormat.DescribeRejectedMedia(media)
             : ChatTranscriptFormat.DescribeAttachment(media, _capabilities.Supports(media.Kind, media.IsAnimated));
         return ChatTranscriptFormat.FormatMediaLine(media, attachment.Order, count, description);
+    }
+
+    /// <summary>
+    ///     Вместо движущегося вложения модель видит только его статическое превью - пусть знает.
+    /// </summary>
+    private static bool IsStaticPreview(EmbeddedMedia embedded)
+    {
+        return embedded.Media.IsThumbnailFallback && embedded.Attachment.Media.IsAnimated;
     }
 
     /// <summary>
@@ -1087,6 +1170,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM rejected the request with attached media (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
         public static partial void EmbeddedMediaRejected(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
 
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request with attached media did not fit into the server limits (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
+        public static partial void EmbeddedMediaDroppedBySize(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
+
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM answer in chat {ChatId} was cut off by the output token limit")]
         public static partial void ResponseTruncatedByLength(ILogger logger, long chatId);
 
@@ -1098,6 +1184,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request in chat {ChatId} did not complete in time")]
         public static partial void RequestTimedOut(ILogger logger, Exception exception, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "HTTP request to the LLM in chat {ChatId} timed out")]
+        public static partial void LlmHttpRequestTimedOut(ILogger logger, Exception exception, long chatId);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "LLM request in chat {ChatId} was aborted by application shutdown")]
         public static partial void RequestAbortedByShutdown(ILogger logger, long chatId);

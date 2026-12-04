@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,6 +9,7 @@ using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Resources;
@@ -210,6 +210,10 @@ public sealed partial class LlmResponseDelivery
     ///     Сообщает участнику, что его лимит обращений исчерпан, - эфемерным сообщением, которое
     ///     видит только он.
     /// </summary>
+    /// <remarks>
+    ///     Картинку отказа бот знает и сам: её описание сразу уходит в историю. Иначе каждый отказ
+    ///     по лимиту стоил бы отдельного вызова vision-модели - и лимит не берёг бы видеокарту.
+    /// </remarks>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public async Task SendLimitExceededAsync(ChatWithLlmCommand command, CancellationToken cancellationToken)
     {
@@ -220,13 +224,15 @@ public sealed partial class LlmResponseDelivery
             return;
         }
 
+        var image = EmbeddedResources.Stop;
         var target = ReplyTarget.For(command);
         Message sent;
         try
         {
+            await using var photo = image.OpenRead();
             sent = await _bot.SendPhoto(
                 target.Chat,
-                new InputFileStream(new MemoryStream(EmbeddedResources.StopJpg), "stop.jpg"),
+                new InputFileStream(photo, image.FileName),
                 LimitExceededCaption,
                 ParseMode.MarkdownV2,
                 target.ReplyParameters,
@@ -249,7 +255,11 @@ public sealed partial class LlmResponseDelivery
         }
 
         // Эфемерное сообщение остаётся в истории: в транскрипте оно помечено как показанное одному участнику
-        await StoreAsync(sent, command.Self, AppliedCustomPrompt.None, cancellationToken);
+        var stored = await StoreAsync(sent, command.Self, AppliedCustomPrompt.None, cancellationToken);
+        if (stored is not null)
+        {
+            await DescribeImageAsync(stored, image, cancellationToken);
+        }
     }
 
     /// <summary>
@@ -301,16 +311,35 @@ public sealed partial class LlmResponseDelivery
     ///     Сохраняет отправленное в историю. Сбой - только в лог: сообщение уже в чате, и повторять
     ///     отправку из-за базы нельзя.
     /// </summary>
+    /// <returns>Сохранённая строка истории или <see langword="null" />, если сохранить не удалось.</returns>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    private async Task StoreAsync(Message sent, User self, AppliedCustomPrompt customPrompt, CancellationToken cancellationToken)
+    private async Task<DbChatMessage?> StoreAsync(Message sent, User self, AppliedCustomPrompt customPrompt, CancellationToken cancellationToken)
     {
         try
         {
-            await _storage.StoreMessageAsync(sent, self, customPrompt, cancellationToken);
+            return await _storage.StoreMessageAsync(sent, self, customPrompt, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             Log.StoreFailed(_logger, ex, sent.Chat.Id, sent.MessageId);
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Записывает в историю готовое описание встроенной картинки: в vision-модель она не пойдёт.
+    ///     Сбой - только в лог: тогда картинку опишет фоновое распознавание.
+    /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    private async Task DescribeImageAsync(DbChatMessage stored, EmbeddedImage image, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _storage.DescribeMediaAsync(stored, image.Description, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            Log.ImageDescriptionNotStored(_logger, ex, stored.ChatId);
         }
     }
 
@@ -388,6 +417,9 @@ public sealed partial class LlmResponseDelivery
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to send the limit exceeded message to chat {ChatId}")]
         public static partial void LimitMessageNotSent(ILogger logger, Exception exception, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to store the known description of the image sent to chat {ChatId}, it will be recognized in the background")]
+        public static partial void ImageDescriptionNotStored(ILogger logger, Exception exception, long chatId);
     }
 }
 

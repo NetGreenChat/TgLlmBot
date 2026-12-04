@@ -94,6 +94,66 @@ public class LlmToolInvokerTests
         Assert.Equal("{\"ok\":true}", result);
     }
 
+    [Fact]
+    public async Task InvokeAsync_CutsHugeTextResultWithExplicitNote()
+    {
+        var invoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), 1000, NullLogger<LlmToolInvoker>.Instance);
+        var tool = AIFunctionFactory.Create(static () => new TextContent(new string('x', 5000)), "get_file_contents", "Файл");
+
+        var result = await invoker.InvokeAsync(Context(tool), TestContext.Current.CancellationToken);
+
+        var text = Assert.IsType<string>(result);
+        Assert.StartsWith(new string('x', 1000) + Environment.NewLine, text, StringComparison.Ordinal);
+        Assert.DoesNotContain(new string('x', 1001), text, StringComparison.Ordinal);
+        Assert.EndsWith("[Результат инструмента обрезан: он слишком длинный, показаны первые 1000 из 5000 символов. Что было дальше, ты не видел - не выдумывай это.]", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_DoesNotSplitSurrogatePairWhenCutting()
+    {
+        var invoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), 10, NullLogger<LlmToolInvoker>.Instance);
+        var tool = AIFunctionFactory.Create(static () => new string('x', 9) + "😀" + new string('y', 100), "search", "Поиск");
+
+        var result = await invoker.InvokeAsync(Context(tool), TestContext.Current.CancellationToken);
+
+        var text = Assert.IsType<string>(result);
+        Assert.StartsWith(new string('x', 9) + Environment.NewLine, text, StringComparison.Ordinal);
+        Assert.Contains("показаны первые 9 из 111 символов", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_CutsHugeBinaryResultMeasuredLikeConnector()
+    {
+        var invoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), 1000, NullLogger<LlmToolInvoker>.Instance);
+        // Двоичный файл из GitHub MCP: коннектор записал бы его в запрос JSON-ом с base64
+        var tool = AIFunctionFactory.Create(
+            static () => new AIContent[] { new TextContent("successfully downloaded binary file"), new DataContent(new byte[100_000], "application/octet-stream") },
+            "get_file_contents",
+            "Файл");
+
+        var result = await invoker.InvokeAsync(Context(tool), TestContext.Current.CancellationToken);
+
+        var text = Assert.IsType<string>(result);
+        Assert.Contains("successfully downloaded binary file", text, StringComparison.Ordinal);
+        Assert.Contains("[Результат инструмента обрезан", text, StringComparison.Ordinal);
+        Assert.True(text.Length < 1300);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_KeepsResultWithinDefaultLimitIntact()
+    {
+        var invoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), NullLogger<LlmToolInvoker>.Instance);
+        var exact = new string('я', LlmToolInvoker.DefaultMaxResultChars);
+        var tool = AIFunctionFactory.Create(() => exact, "get_file_contents", "Файл");
+        var huge = AIFunctionFactory.Create(static () => new string('я', 3 * LlmToolInvoker.DefaultMaxResultChars), "get_file_contents", "Файл");
+
+        var kept = await invoker.InvokeAsync(Context(tool), TestContext.Current.CancellationToken);
+        var cut = await invoker.InvokeAsync(Context(huge), TestContext.Current.CancellationToken);
+
+        Assert.Equal(exact, kept);
+        Assert.StartsWith(exact + Environment.NewLine, Assert.IsType<string>(cut), StringComparison.Ordinal);
+    }
+
     private static FunctionInvocationContext Context(AIFunction function)
     {
         return new()

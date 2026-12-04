@@ -25,7 +25,7 @@ public static class TelegramCommandResponderExtensions
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(responder);
-        return responder.ReplyWithPhotoAsync(request, EmbeddedResources.NoJpg, "no.jpg", caption, ParseMode.None, cancellationToken);
+        return responder.ReplyWithPhotoAsync(request, EmbeddedResources.No, caption, ParseMode.None, cancellationToken);
     }
 
     /// <summary>
