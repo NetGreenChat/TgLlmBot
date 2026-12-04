@@ -1,6 +1,5 @@
 using System.Threading;
 using System.Threading.Tasks;
-using TgLlmBot.Models;
 
 namespace TgLlmBot.Services.Llm.Descriptions;
 
@@ -19,6 +18,9 @@ public interface IMediaDescriber
     /// </summary>
     /// <param name="request">Вложение и всё, что о нём известно.</param>
     /// <param name="cancellationToken">Токен отмены операции.</param>
-    /// <returns>Компактное описание вложения либо признак неудачи.</returns>
-    Task<Result<string>> DescribeAsync(MediaDescriptionRequest request, CancellationToken cancellationToken);
+    /// <returns>
+    ///     Описание (полное или оборванное лимитом токенов) либо неудача - временная, если стоит
+    ///     повторить позже, или постоянная, если сервер модели отказался от самого вложения.
+    /// </returns>
+    Task<MediaDescriptionResult> DescribeAsync(MediaDescriptionRequest request, CancellationToken cancellationToken);
 }

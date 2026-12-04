@@ -111,6 +111,20 @@ internal sealed class FakePreparer : IMediaPreparer
             ? Result<PreparedMedia>.Success(prepared)
             : Result<PreparedMedia>.Fail());
     }
+
+    public Task<MediaOperationResult<PreparedMedia>> PrepareAsync(
+        DbChatMessageMedia media,
+        MediaPreparationSource source,
+        CancellationToken cancellationToken)
+    {
+        Requested.Add(media);
+        var key = source is MediaPreparationSource.ThumbnailOnly
+            ? media.ThumbnailFileId ?? string.Empty
+            : media.DownloadFileId ?? media.ThumbnailFileId ?? string.Empty;
+        return Task.FromResult(Prepared.TryGetValue(key, out var prepared)
+            ? MediaOperationResult<PreparedMedia>.Success(prepared)
+            : MediaOperationResult<PreparedMedia>.PermanentFailure());
+    }
 }
 
 internal sealed class FakeGroupTracker : IMediaGroupTracker

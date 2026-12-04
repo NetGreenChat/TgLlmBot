@@ -1,5 +1,4 @@
 using System;
-using System.Linq;
 
 namespace TgLlmBot.Services.Media;
 
@@ -8,12 +7,17 @@ namespace TgLlmBot.Services.Media;
 ///     для модели является.
 /// </summary>
 /// <remarks>
-///     Цепочка кадров отправляется тем же способом, что и видео: data-url вида
-///     <c>data:video/jpeg;base64,кадр1,кадр2,...</c> - так его понимает vLLM, а модель
-///     видит обычное видео и получает метки времени по <see cref="Animation" />.
+///     Анимированный стикер (TGS) уходит модели так же, как любое другое видео, - одним файлом:
+///     кадры, отрисованные у себя, собираются в MJPEG-AVI (<see cref="MjpegAviWriter" />).
+///     Кадры через запятую в одном data-url и <c>media_io_kwargs</c> с их таймингом понимает
+///     только Python-vLLM, а rust-фронтенд отвечает на них 400.
 /// </remarks>
 public sealed class PreparedMedia
 {
+    private const string DataUrlPrefix = "data:";
+
+    private const string Base64Marker = ";base64,";
+
     private PreparedMedia(
         PreparedMediaKind kind,
         string dataUrl,
@@ -44,9 +48,13 @@ public sealed class PreparedMedia
     public int PayloadBytes { get; }
 
     /// <summary>
-    ///     Тайминг исходной анимации. Есть только у <see cref="PreparedMediaKind.RenderedFrames" />:
-    ///     для видео целиком его определит сам сервер модели при декодировании.
+    ///     Кадры и тайминг исходной анимации, если видео собрано из кадров, отрисованных у себя
+    ///     (анимированный стикер TGS), иначе <see langword="null" />.
     /// </summary>
+    /// <remarks>
+    ///     Сам тайминг уже зашит в видео (частота кадров - кадры на длительность анимации), а здесь
+    ///     нужен затем, чтобы промпт мог сказать модели, откуда у видео белый фон.
+    /// </remarks>
     public RenderedAnimation? Animation { get; }
 
     /// <summary>
@@ -68,7 +76,7 @@ public sealed class PreparedMedia
         ArgumentException.ThrowIfNullOrEmpty(mediaType);
         return new(
             PreparedMediaKind.Image,
-            BuildDataUrl(mediaType, Convert.ToBase64String(content)),
+            BuildDataUrl(mediaType, content),
             content.Length,
             animation: null,
             isThumbnailFallback: false);
@@ -83,7 +91,7 @@ public sealed class PreparedMedia
         ArgumentException.ThrowIfNullOrEmpty(mediaType);
         return new(
             PreparedMediaKind.Image,
-            BuildDataUrl(mediaType, Convert.ToBase64String(content)),
+            BuildDataUrl(mediaType, content),
             content.Length,
             animation: null,
             isThumbnailFallback: true);
@@ -98,29 +106,52 @@ public sealed class PreparedMedia
         ArgumentException.ThrowIfNullOrEmpty(mediaType);
         return new(
             PreparedMediaKind.VideoFile,
-            BuildDataUrl(mediaType, Convert.ToBase64String(content)),
+            BuildDataUrl(mediaType, content),
             content.Length,
             animation: null,
             isThumbnailFallback: false);
     }
 
     /// <summary>
-    ///     Цепочка кадров, отрендеренных из анимации у себя.
+    ///     Видео, собранное из кадров анимации, отрисованных у себя: MJPEG-AVI с частотой
+    ///     "кадры на длительность исходной анимации". Для модели это обычный файл видео.
     /// </summary>
-    public static PreparedMedia RenderedFrames(RenderedAnimation animation)
+    public static PreparedMedia RenderedVideo(RenderedAnimation animation)
     {
         ArgumentNullException.ThrowIfNull(animation);
-        var frames = string.Join(',', animation.Frames.Select(Convert.ToBase64String));
+        var video = MjpegAviWriter.Write(
+            animation.Frames,
+            animation.FrameWidth,
+            animation.FrameHeight,
+            animation.SourceDuration);
         return new(
-            PreparedMediaKind.RenderedFrames,
-            BuildDataUrl(MediaFormatDetector.JpegFramesMediaType, frames),
-            animation.Frames.Sum(static x => x.Length),
+            PreparedMediaKind.VideoFile,
+            BuildDataUrl(MjpegAviWriter.MediaType, video),
+            video.Length,
             animation,
             isThumbnailFallback: false);
     }
 
-    private static string BuildDataUrl(string mediaType, string base64Payload)
+    /// <summary>
+    ///     Собирает data-url одной аллокацией: base64 пишется сразу в итоговую строку, без
+    ///     промежуточной строки и её копии при склейке.
+    /// </summary>
+    private static string BuildDataUrl(string mediaType, byte[] content)
     {
-        return string.Concat("data:", mediaType, ";base64,", base64Payload);
+        var base64Length = checked(((content.Length + 2) / 3) * 4);
+        var length = checked(DataUrlPrefix.Length + mediaType.Length + Base64Marker.Length + base64Length);
+        return string.Create(length, (MediaType: mediaType, Content: content), static (destination, state) =>
+        {
+            DataUrlPrefix.CopyTo(destination);
+            var position = DataUrlPrefix.Length;
+            state.MediaType.CopyTo(destination[position..]);
+            position += state.MediaType.Length;
+            Base64Marker.CopyTo(destination[position..]);
+            position += Base64Marker.Length;
+            if (!Convert.TryToBase64Chars(state.Content, destination[position..], out var written) || written != destination.Length - position)
+            {
+                throw new InvalidOperationException("Base64 payload does not fit into the data URL.");
+            }
+        });
     }
 }

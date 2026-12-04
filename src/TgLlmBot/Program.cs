@@ -78,7 +78,11 @@ public partial class Program
 
     private const int MediaRecognitionQueueCapacityPerChat = 200;
 
+    private const int MediaRecognitionMaxAttempts = 3;
+
     private static readonly TimeSpan MediaSweepInterval = TimeSpan.FromMinutes(5);
+
+    private static readonly TimeSpan AnimatedStickerRenderTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
     ///     Таймаут одного HTTP-запроса к основной модели. На весь запрос вместе с вызовами
@@ -379,8 +383,10 @@ public partial class Program
         // Описания вложений для истории: отдельные от LLM-запросов per-chat очереди, потому что
         // описывать надо все картинки чата, а не только те, что пришли вместе с обращением к боту
         builder.Services.AddSingleton<ITelegramMediaDownloader, DefaultTelegramMediaDownloader>();
-        // Анимированные стикеры (TGS) не откроет ни один декодер видео - их кадры рисуются на месте,
-        // остальное подготовщик отдаёт модели как есть
+        // Анимированные стикеры (TGS) не откроет ни один декодер видео - их кадры рисуются на месте
+        // (с проверкой анимации и бюджетом времени) и собираются в видео, остальное подготовщик
+        // отдаёт модели как есть
+        builder.Services.AddSingleton(new DefaultAnimatedStickerRendererOptions(AnimatedStickerRenderTimeout));
         builder.Services.AddSingleton<IAnimatedStickerRenderer, DefaultAnimatedStickerRenderer>();
         builder.Services.AddSingleton<IMediaPreparer, DefaultMediaPreparer>();
         builder.Services.AddSingleton<IMediaDescriptionCache, DefaultMediaDescriptionCache>();
@@ -397,7 +403,10 @@ public partial class Program
             hostLifetime.ApplicationStopping.Register(queues.Complete);
             return queues;
         });
-        builder.Services.AddSingleton(new MediaRecognitionBackgroundServiceOptions(MediaSweepInterval, config.Telegram.BotName));
+        builder.Services.AddSingleton(new MediaRecognitionBackgroundServiceOptions(
+            MediaSweepInterval,
+            config.Telegram.BotName,
+            MediaRecognitionMaxAttempts));
         builder.Services.AddHostedService<MediaRecognitionBackgroundService>();
         // LLM Chat
         builder.Services.AddModelInfoTool();
