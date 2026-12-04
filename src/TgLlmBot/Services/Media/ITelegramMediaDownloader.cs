@@ -1,6 +1,5 @@
 using System.Threading;
 using System.Threading.Tasks;
-using TgLlmBot.Models;
 
 namespace TgLlmBot.Services.Media;
 
@@ -15,8 +14,9 @@ public interface ITelegramMediaDownloader
     /// <param name="fileId">Идентификатор файла в Telegram.</param>
     /// <param name="cancellationToken">Токен отмены операции.</param>
     /// <returns>
-    ///     Содержимое файла с определённым по сигнатуре форматом либо признак неудачи -
-    ///     если файл не скачался, оказался пустым, слишком большим или неизвестного формата.
+    ///     Содержимое файла с определённым по сигнатуре форматом либо неудача: временная - если
+    ///     подвела сеть или Telegram (таймаут, 429, 5xx), постоянная - если файл пустой, слишком
+    ///     большой, неизвестного формата или Telegram отказался его отдавать.
     /// </returns>
-    Task<Result<DownloadedMedia>> DownloadAsync(string fileId, CancellationToken cancellationToken);
+    Task<MediaOperationResult<DownloadedMedia>> DownloadAsync(string fileId, CancellationToken cancellationToken);
 }

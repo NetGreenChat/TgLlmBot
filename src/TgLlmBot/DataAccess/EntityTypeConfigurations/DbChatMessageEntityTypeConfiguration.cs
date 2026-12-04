@@ -25,15 +25,18 @@ public class DbChatMessageEntityTypeConfiguration : IEntityTypeConfiguration<DbC
         // Перечисление строкой - как и у вложений: в базу чаще смотрят глазами, чем джойнят по ней
         builder.Property(x => x.CustomPromptScope).HasConversion<string>().HasMaxLength(32).IsRequired();
 
-        // Индекс для CTE target_message (MessageId, ChatId)
+        // Одно сообщение чата - одна строка: правка обновляет её, а не дописывает дубль.
+        // Эфемерные сообщения Telegram отдаёт с MessageId = 0, у них уникальности нет
         builder.HasIndex(e => new
             {
-                e.MessageId,
-                e.ChatId
+                e.ChatId,
+                e.MessageId
             })
-            .HasDatabaseName("idx_chathistory_messageid_chatid");
+            .HasDatabaseName("ux_chathistory_chatid_messageid")
+            .IsUnique()
+            .HasFilter("\"MessageId\" <> 0");
 
-        // Основной композитный индекс (ChatId, Date DESC)
+        // Окно истории: последние сообщения чата (ChatId, Date DESC)
         builder.HasIndex(e => new
             {
                 e.ChatId,
@@ -41,16 +44,6 @@ public class DbChatMessageEntityTypeConfiguration : IEntityTypeConfiguration<DbC
             })
             .HasDatabaseName("idx_chathistory_chatid_date_desc")
             .IsDescending(false, true); // ChatId ASC, Date DESC
-
-        // Дополнительный индекс (опционально)
-        builder.HasIndex(e => new
-            {
-                e.ChatId,
-                e.MessageId,
-                e.Date
-            })
-            .HasDatabaseName("idx_chathistory_chatid_messageid_date")
-            .IsDescending(false, false, true); // ChatId ASC, MessageId ASC, Date DESC
 
         // Сборка альбома обратно в одно логическое сообщение
         builder.HasIndex(e => new
@@ -60,5 +53,14 @@ public class DbChatMessageEntityTypeConfiguration : IEntityTypeConfiguration<DbC
             })
             .HasDatabaseName("idx_chathistory_chatid_mediagroupid")
             .HasFilter("\"MediaGroupId\" IS NOT NULL");
+
+        // Ветка реплаев: сообщения одной цепочки ответов друг на друга
+        builder.HasIndex(e => new
+            {
+                e.ChatId,
+                e.MessageThreadId
+            })
+            .HasDatabaseName("idx_chathistory_chatid_messagethreadid")
+            .HasFilter("\"MessageThreadId\" IS NOT NULL");
     }
 }

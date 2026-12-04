@@ -22,6 +22,12 @@ public static class MediaKindNames
             DbMediaKind.Sticker => isAnimated ? "анимированный стикер" : "стикер",
             DbMediaKind.Animation => "гифка",
             DbMediaKind.Video => "видео",
+            DbMediaKind.Audio => "аудио",
+            DbMediaKind.Voice => "голосовое сообщение",
+            DbMediaKind.Document => "файл",
+            DbMediaKind.Poll => "опрос",
+            DbMediaKind.Location => "геопозиция",
+            DbMediaKind.Contact => "контакт",
             _ => "вложение"
         };
     }
@@ -37,6 +43,12 @@ public static class MediaKindNames
             DbMediaKind.Sticker => isAnimated ? "анимированного стикера" : "стикера",
             DbMediaKind.Animation => "гифки",
             DbMediaKind.Video => "видео",
+            DbMediaKind.Audio => "аудио",
+            DbMediaKind.Voice => "голосового сообщения",
+            DbMediaKind.Document => "файла",
+            DbMediaKind.Poll => "опроса",
+            DbMediaKind.Location => "геопозиции",
+            DbMediaKind.Contact => "контакта",
             _ => "вложения"
         };
     }

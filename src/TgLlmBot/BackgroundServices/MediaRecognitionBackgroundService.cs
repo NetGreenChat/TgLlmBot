@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -15,6 +14,7 @@ using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Descriptions;
 using TgLlmBot.Services.Media;
+using TgLlmBot.Utils;
 
 namespace TgLlmBot.BackgroundServices;
 
@@ -23,12 +23,24 @@ namespace TgLlmBot.BackgroundServices;
 ///     их компактно - с оглядкой на историю чата. Готовые описания оседают в базе.
 /// </summary>
 /// <remarks>
-///     Ответ бота от этого воркера не зависит: вложения сообщений, на которые бот отвечает,
-///     уезжают в ответный запрос сами по себе. Здесь готовится память на будущее - описания
-///     нужны затем, чтобы через час спросить про присланную картинку было о чём.
+///     <para>
+///         Ответ бота от этого воркера не зависит: вложения сообщений, на которые бот отвечает,
+///         уезжают в ответный запрос сами по себе. Здесь готовится память на будущее - описания
+///         нужны затем, чтобы через час спросить про присланную картинку было о чём.
+///     </para>
+///     <para>
+///         Каждая попытка описать вложение записывается в базу до начала работы с файлом
+///         (<see cref="ITelegramMessageStorage.RegisterMediaAttemptAsync" />). Временный сбой
+///         (сервер модели перезапускается, сеть, Telegram) оставляет вложение недоделанным -
+///         его повторит следующий проход подчистки, - пока попытки не кончатся. Вложение,
+///         исчерпавшее попытки, сразу становится <see cref="DbMediaRecognitionStatus.Failed" />,
+///         без работы с файлом: так даже стикер, который роняет процесс целиком, после рестартов
+///         не будет ронять его по кругу.
+///     </para>
 /// </remarks>
 public partial class MediaRecognitionBackgroundService : BackgroundService
 {
+    private readonly LlmCapabilitiesConfiguration _capabilities;
     private readonly IMediaDescriptionCache _descriptionCache;
     private readonly IMediaDescriber _describer;
     private readonly ILogger<MediaRecognitionBackgroundService> _logger;
@@ -36,13 +48,6 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     private readonly IMediaPreparer _preparer;
     private readonly IMediaRecognitionQueues _queues;
     private readonly ITelegramMessageStorage _storage;
-    private readonly LlmCapabilitiesConfiguration _capabilities;
-
-    /// <summary>
-    ///     Сообщения, задания по которым подчистка уже переставила в очередь и которые ещё не разобраны.
-    /// </summary>
-    private readonly ConcurrentDictionary<(long ChatId, int MessageId), byte> _sweptMessages = new();
-
     private readonly TimeProvider _timeProvider;
 
     public MediaRecognitionBackgroundService(
@@ -109,12 +114,15 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     ///     Периодически возвращает в очередь вложения, застрявшие на полпути.
     /// </summary>
     /// <remarks>
-    ///     Подбирает и не описанное с прошлого запуска, и отброшенное переполнившейся очередью:
-    ///     в базе такие вложения висят в состоянии <see cref="DbMediaRecognitionStatus.Pending" />.
-    ///     Вложение остаётся <see cref="DbMediaRecognitionStatus.Pending" /> всё время, пока задание
-    ///     стоит в очереди и обрабатывается, поэтому уже переставленное подчистка пропускает: иначе
-    ///     на разгребании длинной очереди каждый проход набивал бы её копиями того, что в ней и так
-    ///     лежит, и свежие сообщения чата вытеснялись бы дропом.
+    ///     Подбирает и не описанное с прошлого запуска, и не поместившееся в переполненную очередь,
+    ///     и отложенное после временного сбоя: в базе такие вложения висят в состоянии
+    ///     <see cref="DbMediaRecognitionStatus.Pending" />. Вложение остаётся Pending всё время,
+    ///     пока задание стоит в очереди и обрабатывается, - кто бы его ни поставил, диспетчер при
+    ///     приёме или сама подчистка. Копию такого задания очередь не ставит
+    ///     (<see cref="IMediaRecognitionQueues.TryEnqueue" />): иначе каждый проход набивал бы её
+    ///     тем, что в ней и так лежит, а вложение после временного сбоя сжигало бы следующую
+    ///     попытку сразу, а не через проход. Что в очередь не встало, подчистка не запоминает - его
+    ///     подберёт следующий проход.
     /// </remarks>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     private async Task SweepUnfinishedMediaAsync(CancellationToken stoppingToken)
@@ -123,8 +131,9 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         {
             try
             {
-                var unfinishedMessages = await _storage.SelectMessagesWithUnfinishedMediaAsync(stoppingToken);
-                var requeued = 0;
+                var unfinishedMessages = await _storage.SelectMessagesWithUnfinishedMediaAsync([.. _queues.Readers.Keys], stoppingToken);
+                var queued = 0;
+                var deferred = 0;
                 foreach (var unfinishedMessage in unfinishedMessages)
                 {
                     if (unfinishedMessage.Media.Count is 0)
@@ -132,27 +141,25 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                         continue;
                     }
 
-                    var key = (unfinishedMessage.ChatId, unfinishedMessage.MessageId);
-                    if (!_sweptMessages.TryAdd(key, 0))
+                    if (_queues.TryEnqueue(unfinishedMessage.ChatId, new(unfinishedMessage)))
                     {
-                        continue;
-                    }
-
-                    var job = new MediaRecognitionJob(unfinishedMessage);
-                    if (_queues.TryEnqueue(unfinishedMessage.ChatId, job))
-                    {
-                        requeued++;
+                        queued++;
                     }
                     else
                     {
-                        // В очередь не попало - пусть попробует следующий проход
-                        _sweptMessages.TryRemove(key, out _);
+                        // В очередь не встало (переполнена) - пусть попробует следующий проход
+                        deferred++;
                     }
                 }
 
-                if (requeued > 0)
+                if (queued > 0)
                 {
-                    Log.UnfinishedMediaRequeued(_logger, requeued);
+                    Log.UnfinishedMediaQueued(_logger, queued);
+                }
+
+                if (deferred > 0)
+                {
+                    Log.UnfinishedMediaDeferred(_logger, deferred);
                 }
 
                 await Task.Delay(_options.SweepInterval, _timeProvider, stoppingToken);
@@ -224,20 +231,13 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         try
         {
             // Перечитываем строку из базы: статус вложений могли изменить соседние задания
-            var row = await _storage.SelectMessageAsync(job.ChatId, job.MessageId, cancellationToken);
+            var row = await _storage.SelectMessageByIdAsync(job.StoredMessageId, cancellationToken);
             if (row is null)
             {
                 return;
             }
 
-            var relatedText = (row.Caption ?? row.Text)?.Trim();
-            var changedMedia = new List<DbChatMessageMedia>();
-
-            // История одна на всё сообщение - грузится лениво, по первому вложению, которое
-            // реально придётся описывать
-            string? historyTranscript = null;
-            var historyLoaded = false;
-
+            var context = new JobContext(row, _storage, _options.BotName);
             foreach (var media in row.Media.OrderBy(static x => x.Order))
             {
                 if (media.Status is not DbMediaRecognitionStatus.Pending)
@@ -245,30 +245,12 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                     continue;
                 }
 
-                if (!historyLoaded)
+                if (await ProcessMediaAsync(context, media, cancellationToken))
                 {
-                    var history = await _storage.SelectContextMessagesBeforeAsync(
-                        row.ChatId,
-                        row.MessageId,
-                        row.Date,
-                        cancellationToken);
-                    historyTranscript = ChatTranscriptBuilder.BuildTranscript(history, _options.BotName);
-                    historyLoaded = true;
+                    // Результат сохраняется сразу, по одному вложению: если следующее уронит
+                    // процесс, готовое уже не пропадёт
+                    await _storage.UpdateMediaAsync([media], cancellationToken);
                 }
-
-                var description = await DescribeAsync(media, relatedText, historyTranscript, cancellationToken);
-                if (description is not null)
-                {
-                    media.ShortDescription = Truncate(description, MediaDescriptionLimits.ShortMaxLength);
-                    media.Status = DbMediaRecognitionStatus.Ready;
-                }
-
-                changedMedia.Add(media);
-            }
-
-            if (changedMedia.Count > 0 && !cancellationToken.IsCancellationRequested)
-            {
-                await _storage.UpdateMediaAsync([.. changedMedia], cancellationToken);
             }
 
             Log.HandledJob(_logger, job.ChatId, job.MessageId);
@@ -279,26 +261,27 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         }
         catch (Exception ex)
         {
+            // Вложение осталось Pending, а попытка уже засчитана: подчистка повторит его,
+            // пока попытки не кончатся, - бесконечного повтора не будет
             Log.JobFailed(_logger, job.ChatId, job.MessageId, ex);
         }
         finally
         {
-            // Задание разобрано - подчистка снова вправе переставить сообщение, если что-то
-            // осталось Pending (например, упали посреди обработки)
-            _sweptMessages.TryRemove((job.ChatId, job.MessageId), out _);
+            // Задание разобрано - очередь снимает с сообщения свою отметку, и подчистка снова
+            // вправе поставить его, если что-то осталось Pending (например, отложено после
+            // временного сбоя)
+            job.MarkHandled();
         }
     }
 
     /// <summary>
-    ///     Описывает одно вложение и возвращает компактный текст либо <see langword="null" />,
-    ///     если описать не удалось (состояние вложения меняет на себя).
+    ///     Описывает одно вложение и меняет его состояние.
     /// </summary>
-    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    private async Task<string?> DescribeAsync(
-        DbChatMessageMedia media,
-        string? relatedText,
-        string? historyTranscript,
-        CancellationToken cancellationToken)
+    /// <returns>
+    ///     <see langword="true" />, если состояние вложения изменилось и его нужно сохранить;
+    ///     <see langword="false" />, если вложение остаётся Pending до следующей попытки или его уже нет.
+    /// </returns>
+    private async Task<bool> ProcessMediaAsync(JobContext context, DbChatMessageMedia media, CancellationToken cancellationToken)
     {
         if (!_capabilities.Supports(media.Kind, media.IsAnimated))
         {
@@ -306,92 +289,236 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
             // в историю уходит пометка, что распознавание такого вложения не поддерживается
             media.ShortDescription = LlmCapabilitiesConfiguration.DescribeUnsupported(media.Kind, media.IsAnimated);
             media.Status = DbMediaRecognitionStatus.Unsupported;
-            return null;
+            return true;
         }
 
         if (!media.HasShowableFile)
         {
             // Показать модели нечего: у вложения нет ни своего файла, ни превью
             media.Status = DbMediaRecognitionStatus.Unsupported;
-            return null;
+            return true;
         }
 
         // Кэш описаний - только для стикеров: они прилетают в чат одни и те же по многу раз,
-        // а картинки, гифки и видео дешевле описать заново, чем хранить их описания вечно
+        // а картинки, гифки и видео дешевле описать заново, чем хранить их описания вечно.
+        // Кэш у каждого чата свой: описание снято с оглядкой на историю этого чата
+        var chatId = context.Message.ChatId;
         CachedMediaDescription? cached = null;
         if (media.Kind is DbMediaKind.Sticker)
         {
-            var lookup = await _descriptionCache.TryGetAsync(media.FileUniqueId, cancellationToken);
+            var lookup = await _descriptionCache.TryGetAsync(chatId, media.FileUniqueId, cancellationToken);
             cached = lookup.IsFailed ? null : lookup.Value;
         }
 
-        // Описание, снятое с самого стикера, окончательно: лучше него уже не будет
+        // Описание, снятое с самого стикера, окончательно: лучше него уже не будет, и трогать
+        // файл незачем
         if (cached is { IsFallback: false })
         {
             Log.DescriptionServedFromCache(_logger, media.FileUniqueId);
-            return cached.Description;
+            return MarkReady(media, cached.Description);
         }
 
-        var prepared = await _preparer.PrepareAsync(media, cancellationToken);
+        // Попытка засчитывается до работы с файлом: если файл уронит процесс, после рестарта
+        // счётчик уже будет записан
+        var attempt = await _storage.RegisterMediaAttemptAsync(media.Id, cancellationToken);
+        if (attempt is int.MaxValue)
+        {
+            // Вложение удалили вместе со старой историей - описывать нечего
+            return false;
+        }
+
+        if (attempt > _options.MaxAttempts)
+        {
+            Log.AttemptsExhausted(_logger, chatId, context.Message.MessageId, media.FileUniqueId, _options.MaxAttempts);
+            return cached is not null
+                ? MarkReady(media, cached.Description)
+                : MarkFailed(media);
+        }
+
+        // Пока попытки есть, временный сбой с самим файлом - повод попробовать его же в следующий
+        // раз, а не соглашаться на превью: описание по одному кадру стало бы окончательным.
+        // На последней попытке берём то, что есть
+        var source = attempt < _options.MaxAttempts
+            ? MediaPreparationSource.FileOrThumbnailOnPermanentFailure
+            : MediaPreparationSource.FileOrThumbnail;
+        var prepared = await _preparer.PrepareAsync(media, source, cancellationToken);
         if (prepared.IsFailed)
         {
-            if (cached is not null)
-            {
-                // Разглядеть заново не вышло: описание с превью хуже, чем хотелось бы, но лучше, чем ничего
-                Log.DescriptionServedFromCache(_logger, media.FileUniqueId);
-                return cached.Description;
-            }
-
-            media.Status = DbMediaRecognitionStatus.Failed;
-            return null;
+            return SettleFailure(context, media, cached, prepared.IsTransientFailure, attempt);
         }
 
         if (cached is not null && prepared.Value.IsThumbnailFallback)
         {
             // Превью, с которого описание уже снято, гонять через модель второй раз незачем
             Log.DescriptionServedFromCache(_logger, media.FileUniqueId);
-            return cached.Description;
+            return MarkReady(media, cached.Description);
         }
 
-        var request = new MediaDescriptionRequest(
-            prepared.Value,
-            media.Kind,
-            media.IsAnimated,
-            relatedText,
-            historyTranscript);
-        var described = await _describer.DescribeAsync(request, cancellationToken);
-        if (described.IsFailed)
+        var described = await DescribePreparedAsync(context, media, prepared.Value, cancellationToken);
+        if (described.Status is MediaDescriptionStatus.PermanentFailure
+            && !prepared.Value.IsThumbnailFallback
+            && !string.IsNullOrEmpty(media.ThumbnailFileId))
         {
+            // Сервер модели отказался от самого файла (не декодировал, не принял по размеру):
+            // повтор дал бы тот же отказ, а статическое превью он, скорее всего, примет
+            Log.FallingBackToThumbnail(_logger, chatId, context.Message.MessageId, media.FileUniqueId);
+            prepared = await _preparer.PrepareAsync(media, MediaPreparationSource.ThumbnailOnly, cancellationToken);
+            if (prepared.IsFailed)
+            {
+                return SettleFailure(context, media, cached, prepared.IsTransientFailure, attempt);
+            }
+
             if (cached is not null)
             {
                 Log.DescriptionServedFromCache(_logger, media.FileUniqueId);
-                return cached.Description;
+                return MarkReady(media, cached.Description);
             }
 
-            media.Status = DbMediaRecognitionStatus.Failed;
-            return null;
+            described = await DescribePreparedAsync(context, media, prepared.Value, cancellationToken);
         }
 
-        if (media.Kind is DbMediaKind.Sticker)
+        if (described is { Status: MediaDescriptionStatus.Described, Description: { } description })
         {
-            await _descriptionCache.StoreAsync(
-                media.FileUniqueId,
-                described.Value,
-                prepared.Value.IsThumbnailFallback,
-                cancellationToken);
+            if (media.Kind is DbMediaKind.Sticker)
+            {
+                await _descriptionCache.StoreAsync(
+                    chatId,
+                    media.FileUniqueId,
+                    description,
+                    prepared.Value.IsThumbnailFallback,
+                    cancellationToken);
+            }
+
+            return MarkReady(media, description);
         }
 
-        return described.Value;
+        if (described is { Status: MediaDescriptionStatus.Truncated, Description: { } truncated })
+        {
+            // Оборванное лимитом токенов описание не окончательно: в кэш оно не попадает, а
+            // вложение ждёт следующей попытки. На последней берём то, что есть, - это лучше,
+            // чем ничего
+            if (attempt < _options.MaxAttempts)
+            {
+                Log.DescriptionDeferred(_logger, chatId, context.Message.MessageId, media.FileUniqueId, attempt, _options.MaxAttempts);
+                return false;
+            }
+
+            return MarkReady(media, truncated);
+        }
+
+        return SettleFailure(
+            context,
+            media,
+            cached,
+            described.Status is not MediaDescriptionStatus.PermanentFailure,
+            attempt);
     }
 
-    private static string Truncate(string description, int maxLength)
+    /// <summary>
+    ///     Неудача. Временная - вложение остаётся Pending до следующего прохода подчистки, пока
+    ///     попытки не кончатся. Постоянная (или временная на последней попытке) - последнее слово:
+    ///     описание из кэша, снятое когда-то с превью, если оно есть, иначе
+    ///     <see cref="DbMediaRecognitionStatus.Failed" />.
+    /// </summary>
+    private bool SettleFailure(
+        JobContext context,
+        DbChatMessageMedia media,
+        CachedMediaDescription? cached,
+        bool isTransient,
+        int attempt)
     {
-        if (description.Length <= maxLength)
+        if (isTransient && attempt < _options.MaxAttempts)
         {
-            return description;
+            Log.DescriptionDeferred(_logger, context.Message.ChatId, context.Message.MessageId, media.FileUniqueId, attempt, _options.MaxAttempts);
+            return false;
         }
 
-        return string.Concat(description.AsSpan(0, maxLength), "...");
+        if (cached is not null)
+        {
+            // Разглядеть заново не вышло: описание с превью хуже, чем хотелось бы, но лучше, чем ничего
+            Log.DescriptionServedFromCache(_logger, media.FileUniqueId);
+            return MarkReady(media, cached.Description);
+        }
+
+        Log.DescriptionFailed(_logger, context.Message.ChatId, context.Message.MessageId, media.FileUniqueId, isTransient);
+        return MarkFailed(media);
+    }
+
+    private async Task<MediaDescriptionResult> DescribePreparedAsync(
+        JobContext context,
+        DbChatMessageMedia media,
+        PreparedMedia prepared,
+        CancellationToken cancellationToken)
+    {
+        // История нужна только самой модели: она грузится перед первым реальным запросом к ней
+        // и одна на всё сообщение - вложение из кэша или неподдерживаемое её не требует
+        var history = await context.GetHistoryAsync(cancellationToken);
+        var request = new MediaDescriptionRequest(
+            prepared,
+            media.Kind,
+            media.IsAnimated,
+            context.RelatedText,
+            history);
+        return await _describer.DescribeAsync(request, cancellationToken);
+    }
+
+    private static bool MarkReady(DbChatMessageMedia media, string description)
+    {
+        // Обрезка не разрывает суррогатную пару: одиночную половину эмодзи на конце Npgsql не
+        // сохранит, и вложение навсегда осталось бы Pending
+        var sanitized = SurrogatePairSanitizer.SanitizeInvalidUtf16(description);
+        media.ShortDescription = TextTruncation.Truncate(sanitized, MediaDescriptionLimits.ShortMaxLength);
+        media.Status = DbMediaRecognitionStatus.Ready;
+        return true;
+    }
+
+    private static bool MarkFailed(DbChatMessageMedia media)
+    {
+        media.Status = DbMediaRecognitionStatus.Failed;
+        return true;
+    }
+
+    /// <summary>
+    ///     Всё, что нужно для описания вложений одного сообщения: само сообщение, его подпись и
+    ///     история чата до него, которая грузится не раньше, чем понадобится.
+    /// </summary>
+    private sealed class JobContext
+    {
+        private readonly string _botName;
+        private readonly ITelegramMessageStorage _storage;
+        private string? _history;
+        private bool _historyLoaded;
+
+        public JobContext(DbChatMessage message, ITelegramMessageStorage storage, string botName)
+        {
+            Message = message;
+            _storage = storage;
+            _botName = botName;
+            RelatedText = (message.Caption ?? message.Text)?.Trim();
+        }
+
+        public DbChatMessage Message { get; }
+
+        /// <summary>
+        ///     Текст, с которым вложение пришло в чат.
+        /// </summary>
+        public string? RelatedText { get; }
+
+        public async Task<string?> GetHistoryAsync(CancellationToken cancellationToken)
+        {
+            if (!_historyLoaded)
+            {
+                var history = await _storage.SelectContextMessagesBeforeAsync(
+                    Message.ChatId,
+                    Message.MessageId,
+                    Message.Date,
+                    cancellationToken);
+                _history = ChatTranscriptBuilder.BuildTranscript(history, _botName);
+                _historyLoaded = true;
+            }
+
+            return _history;
+        }
     }
 
     private static partial class Log
@@ -420,8 +547,23 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         [LoggerMessage(Level = LogLevel.Debug, Message = "Reused a cached description for file {FileUniqueId}")]
         public static partial void DescriptionServedFromCache(ILogger logger, string fileUniqueId);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "Requeued {RequeuedCount} message(s) with attachments left unfinished")]
-        public static partial void UnfinishedMediaRequeued(ILogger logger, int requeuedCount);
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Attachment {FileUniqueId} of message {MessageId} in chat {ChatId} used up all {MaxAttempts} attempts, marking it failed without touching the file")]
+        public static partial void AttemptsExhausted(ILogger logger, long chatId, int messageId, string fileUniqueId, int maxAttempts);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Model server rejected attachment {FileUniqueId} of message {MessageId} in chat {ChatId}, describing its thumbnail instead")]
+        public static partial void FallingBackToThumbnail(ILogger logger, long chatId, int messageId, string fileUniqueId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Attachment {FileUniqueId} of message {MessageId} in chat {ChatId} is left for a later attempt (attempt {Attempt} of {MaxAttempts})")]
+        public static partial void DescriptionDeferred(ILogger logger, long chatId, int messageId, string fileUniqueId, int attempt, int maxAttempts);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Gave up describing attachment {FileUniqueId} of message {MessageId} in chat {ChatId}, transient failure: {IsTransient}")]
+        public static partial void DescriptionFailed(ILogger logger, long chatId, int messageId, string fileUniqueId, bool isTransient);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "{QueuedCount} message(s) with attachments left unfinished are queued for description")]
+        public static partial void UnfinishedMediaQueued(ILogger logger, int queuedCount);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "{DeferredCount} message(s) with attachments left unfinished did not fit into full queues, the next sweep will retry")]
+        public static partial void UnfinishedMediaDeferred(ILogger logger, int deferredCount);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to sweep messages with attachments left unfinished")]
         public static partial void SweepFailed(ILogger logger, Exception exception);

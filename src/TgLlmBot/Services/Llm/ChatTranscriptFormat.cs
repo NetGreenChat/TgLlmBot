@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using TgLlmBot.Configuration.TypedConfiguration.Llm;
 using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.Media;
 
@@ -35,6 +36,36 @@ public static partial class ChatTranscriptFormat
     /// </summary>
     public const string HistoryStartNote = "[Более ранние сообщения чата в историю не попали]";
 
+    /// <summary>
+    ///     Пометка перед ранними сообщениями ветки реплаев, которые в окно истории уже не влезли.
+    /// </summary>
+    public const string ThreadStartNote =
+        "[Ниже - более ранние сообщения ветки реплаев, к которой относится новое сообщение: в последние сообщения чата они уже не попали]";
+
+    /// <summary>
+    ///     Пометка после ранних сообщений ветки: дальше идёт окно истории, а что было между ними, модель не видит.
+    /// </summary>
+    public const string ThreadGapNote =
+        "[Конец ранних сообщений ветки. Дальше - последние сообщения чата; что писали между ними, сюда не попало]";
+
+    /// <summary>
+    ///     Пометка перед ответом бота, написанным без разовых просьб, - когда он идёт сразу за ответом
+    ///     под просьбой и без пометки граница между ними потерялась бы.
+    /// </summary>
+    public const string NoCustomPromptNote = "[Следующий ответ ты писал в своём обычном стиле, без разовых просьб]";
+
+    /// <summary>
+    ///     Начало служебной строки с текущим временем - для системного промпта и для вычистки
+    ///     из ответа, если модель её повторит.
+    /// </summary>
+    public const string CurrentTimeNotePrefix = "[Текущие дата и время по UTC: ";
+
+    /// <summary>
+    ///     Начало пометки о вложениях твоей следующей реплики (см. <see cref="FormatBotAttachmentsNote" />) -
+    ///     для системного промпта и для вычистки из ответа, если модель её повторит.
+    /// </summary>
+    public const string BotAttachmentsNotePrefix = "[К следующему ответу ты приложил ";
+
     private const int ExcerptMaxLength = 160;
 
     /// <summary>
@@ -47,7 +78,7 @@ public static partial class ChatTranscriptFormat
 
     /// <summary>
     ///     Дата и время по UTC - в том виде, в каком они стоят и в заголовках сообщений,
-    ///     и в системном промпте.
+    ///     и в служебной строке с текущим временем в конце запроса.
     /// </summary>
     public static string FormatTimestamp(DateTimeOffset date)
     {
@@ -165,22 +196,171 @@ public static partial class ChatTranscriptFormat
     }
 
     /// <summary>
+    ///     Эфемерное сообщение - то, что видел только один участник чата (например, «❌ Превышен лимит»
+    ///     от бота). В истории оно остаётся, но служебной строкой, а не обычной репликой: остальные
+    ///     участники его не видели, и модель не должна считать его сказанным в общий чат.
+    /// </summary>
+    /// <param name="date">Когда сообщение было показано.</param>
+    /// <param name="sender">
+    ///     Подпись отправителя или <see langword="null" />, если это служебное сообщение самого бота
+    ///     в запросе на ответ (там бот - это "ты", и подписывать его по имени незачем).
+    /// </param>
+    /// <param name="receiver">Подпись участника, которому сообщение было показано, если он известен.</param>
+    /// <param name="text">Текст или подпись сообщения.</param>
+    /// <param name="attachments">
+    ///     Вложения сообщения одной фразой каждое (см. <see cref="DescribeHistoryMedia" />): например,
+    ///     картинка, которую бот показал вместе с отказом по лимиту.
+    /// </param>
+    public static string FormatEphemeralNote(DateTime date, string? sender, string? receiver, string? text, IReadOnlyList<string> attachments)
+    {
+        ArgumentNullException.ThrowIfNull(attachments);
+        var what = string.IsNullOrEmpty(sender)
+            ? "скрытое служебное сообщение бота"
+            : $"скрытое сообщение от {sender}";
+        var whom = string.IsNullOrEmpty(receiver)
+            ? "его видел только один участник"
+            : $"его видел только {receiver}";
+        var excerpt = Excerpt(text);
+        if (excerpt.Length is 0)
+        {
+            excerpt = "без текста";
+        }
+
+        var note = $"[{FormatTimestamp(date)} | {what}, {whom}, остальные участники - нет: «{excerpt}»";
+        return attachments.Count switch
+        {
+            0 => $"{note}]",
+            1 => $"{note}; к нему приложено вложение - {attachments[0]}]",
+            _ => $"{note}; к нему приложены вложения - {string.Join("; ", attachments)}]"
+        };
+    }
+
+    /// <summary>
+    ///     Пометка в конце user-блока о вложениях, которые ушли в чат вместе со следующей за ним
+    ///     твоей репликой (например, картинка-ответ на команду). Стоит в user-блоке, а не в самой
+    ///     реплике: всё, что модель видит в своих репликах, она норовит воспроизвести.
+    /// </summary>
+    /// <param name="attachments">Вложения одной фразой каждое (см. <see cref="DescribeHistoryMedia" />).</param>
+    public static string FormatBotAttachmentsNote(IReadOnlyList<string> attachments)
+    {
+        ArgumentNullException.ThrowIfNull(attachments);
+        ArgumentOutOfRangeException.ThrowIfZero(attachments.Count);
+        return attachments.Count == 1
+            ? $"{BotAttachmentsNotePrefix}вложение - {attachments[0]}]"
+            : $"{BotAttachmentsNotePrefix}вложения - {string.Join("; ", attachments)}]";
+    }
+
+    /// <summary>
+    ///     Служебная строка с текущими датой и временем. Стоит в самом конце запроса, после
+    ///     истории и нового сообщения: так системный промпт и история не меняются от запроса
+    ///     к запросу, и сервер модели переиспользует их из prefix cache.
+    /// </summary>
+    public static string FormatCurrentTimeNote(DateTimeOffset now)
+    {
+        return $"{CurrentTimeNotePrefix}{FormatTimestamp(now)}]";
+    }
+
+    /// <summary>
+    ///     Текст, который модель видит вместо вложения текущего сообщения или реплая, когда само
+    ///     вложение к запросу не приложено.
+    /// </summary>
+    /// <param name="media">Вложение.</param>
+    /// <param name="modelSupportsKind">Капабилити модели покрывают вложения такого вида.</param>
+    /// <remarks>
+    ///     Готовое описание всегда важнее общих слов: у аудио, голосовых и файлов в нём лежат
+    ///     метаданные (имя, тип, длительность, размер), у опроса или геопозиции - всё их содержимое.
+    ///     Фраза про неподдерживаемое распознавание - только когда описания нет вовсе: иначе модель
+    ///     теряла бы даже то, что о вложении известно.
+    /// </remarks>
+    public static string DescribeAttachment(DbChatMessageMedia media, bool modelSupportsKind)
+    {
+        ArgumentNullException.ThrowIfNull(media);
+        if (!string.IsNullOrWhiteSpace(media.ShortDescription))
+        {
+            return media.ShortDescription;
+        }
+
+        return modelSupportsKind
+            ? DescribeMedia(media)
+            : LlmCapabilitiesConfiguration.DescribeUnsupported(media.Kind, media.IsAnimated);
+    }
+
+    /// <summary>
+    ///     Текст вместо вложения, которое сервер модели отказался принять (например, видео,
+    ///     которое он не смог декодировать): запрос повторяется без него.
+    /// </summary>
+    public static string DescribeRejectedMedia(DbChatMessageMedia media)
+    {
+        ArgumentNullException.ThrowIfNull(media);
+        return !string.IsNullOrWhiteSpace(media.ShortDescription)
+            ? media.ShortDescription
+            : "Разглядеть не удалось: сервер модели не смог открыть это вложение.";
+    }
+
+    /// <summary>
     ///     Строка вложения с его текстовым описанием: "[картинка 2 из 3: что на ней]".
     /// </summary>
     public static string FormatMediaLine(DbChatMessageMedia media, int index, int count, string description)
     {
         ArgumentNullException.ThrowIfNull(media);
-        return $"[{FormatMediaLabel(media, index, count)}: {CleanInline(description)}]";
+        return $"[{DescribeMediaInline(media, index, count, description)}]";
+    }
+
+    /// <summary>
+    ///     Строка вложения сообщения из истории: ссылка на медиа-часть, если в этом запросе вложение
+    ///     приложено нативно, иначе его описание (см. <see cref="DescribeHistoryMedia" />).
+    /// </summary>
+    public static string FormatHistoryMediaLine(DbChatMessageMedia media, int index, int count, EmbeddedMediaReference? reference)
+    {
+        return $"[{DescribeHistoryMedia(media, index, count, reference)}]";
+    }
+
+    /// <summary>
+    ///     Вложение сообщения из истории одной фразой, без скобок, - для строки вложения и для
+    ///     служебных пометок, внутри которых оно упоминается: "картинка: что на ней" или, если в
+    ///     этом запросе вложение приложено нативно, "картинка - это медиа-часть 1 этого запроса, смотри её сам".
+    /// </summary>
+    /// <param name="media">Вложение.</param>
+    /// <param name="index">Номер вложения в сообщении.</param>
+    /// <param name="count">Сколько всего вложений в сообщении.</param>
+    /// <param name="reference">Медиа-часть запроса, если вложение приложено к нему нативно.</param>
+    public static string DescribeHistoryMedia(DbChatMessageMedia media, int index, int count, EmbeddedMediaReference? reference)
+    {
+        ArgumentNullException.ThrowIfNull(media);
+        return reference is null
+            ? DescribeMediaInline(media, index, count, DescribeMedia(media))
+            : DescribeEmbeddedMediaInline(media, index, count, reference.PartNumber, reference.IsStaticPreview);
     }
 
     /// <summary>
     ///     Строка вложения, которое приложено к запросу само по себе: модель смотрит медиа-часть,
     ///     а строка говорит, какая из медиа-частей к какому сообщению относится.
     /// </summary>
-    public static string FormatEmbeddedMediaLine(DbChatMessageMedia media, int index, int count, int partNumber)
+    /// <param name="media">Вложение.</param>
+    /// <param name="index">Номер вложения в сообщении.</param>
+    /// <param name="count">Сколько всего вложений в сообщении.</param>
+    /// <param name="partNumber">Номер медиа-части запроса.</param>
+    /// <param name="isStaticPreview">
+    ///     Вместо движущегося вложения приложено только его статическое превью: по одному кадру
+    ///     о движении не судят, и модель должна это знать.
+    /// </param>
+    /// <param name="renderingNote">
+    ///     Оговорка о том, как вложение подготовлено к показу, - например, что прозрачный фон
+    ///     отрисованного стикера заменён серым. Без неё модель описывает подложку как часть рисунка.
+    /// </param>
+    public static string FormatEmbeddedMediaLine(
+        DbChatMessageMedia media,
+        int index,
+        int count,
+        int partNumber,
+        bool isStaticPreview,
+        string? renderingNote = null)
     {
         ArgumentNullException.ThrowIfNull(media);
-        return $"[{FormatMediaLabel(media, index, count)} - это медиа-часть {partNumber.ToString(CultureInfo.InvariantCulture)} этого запроса, смотри её сам]";
+        var line = DescribeEmbeddedMediaInline(media, index, count, partNumber, isStaticPreview);
+        return string.IsNullOrWhiteSpace(renderingNote)
+            ? $"[{line}]"
+            : $"[{line}. {CleanInline(renderingNote)}]";
     }
 
     /// <summary>
@@ -268,7 +448,8 @@ public static partial class ChatTranscriptFormat
 
     /// <summary>
     ///     Убирает из начала ответа модели служебную разметку, если та всё же её воспроизвела:
-    ///     заголовок сообщения, строку реплая или разделитель. В чат это уходить не должно.
+    ///     заголовок сообщения, строку реплая, разделитель, строку с текущим временем или пометку
+    ///     о вложениях своей реплики. В чат это уходить не должно.
     /// </summary>
     public static string StripLeakedMarkup(string text)
     {
@@ -293,11 +474,33 @@ public static partial class ChatTranscriptFormat
     {
         return line.SequenceEqual(CurrentMessageMarker)
                || line.StartsWith("↳ в ответ на ", StringComparison.Ordinal)
+               || line.StartsWith(CurrentTimeNotePrefix, StringComparison.Ordinal)
+               || line.StartsWith(BotAttachmentsNotePrefix, StringComparison.Ordinal)
                || HeaderLineRegex().IsMatch(line);
     }
 
     [GeneratedRegex(@"^#\d+(, #\d+)* \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} \| ")]
     private static partial Regex HeaderLineRegex();
+
+    /// <summary>
+    ///     "картинка 2 из 3: что на ней".
+    /// </summary>
+    private static string DescribeMediaInline(DbChatMessageMedia media, int index, int count, string description)
+    {
+        return $"{FormatMediaLabel(media, index, count)}: {CleanInline(description)}";
+    }
+
+    /// <summary>
+    ///     "картинка - это медиа-часть 1 этого запроса, смотри её сам".
+    /// </summary>
+    private static string DescribeEmbeddedMediaInline(DbChatMessageMedia media, int index, int count, int partNumber, bool isStaticPreview)
+    {
+        var label = FormatMediaLabel(media, index, count);
+        var part = partNumber.ToString(CultureInfo.InvariantCulture);
+        return isStaticPreview
+            ? $"{label} - медиа-часть {part} этого запроса: только один статический кадр-превью, само движение показать не получилось"
+            : $"{label} - это медиа-часть {part} этого запроса, смотри её сам";
+    }
 
     /// <summary>
     ///     "картинка", "картинка 2 из 3", "стикер 😀 из набора «Cats»".

@@ -1,4 +1,5 @@
-using TgLlmBot.Models;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace TgLlmBot.Services.Media;
 
@@ -16,9 +17,12 @@ public interface IAnimatedStickerRenderer
     ///     Рисует из анимации несколько равномерно распределённых по времени кадров.
     /// </summary>
     /// <param name="content">Содержимое файла TGS.</param>
+    /// <param name="cancellationToken">Токен отмены операции.</param>
     /// <returns>
-    ///     Кадры в JPEG вместе с таймингом исходника либо признак неудачи - если это не Lottie,
-    ///     анимация не разобралась или отрисовать её не удалось.
+    ///     Кадры в JPEG вместе с таймингом исходника либо неудача: постоянная - если это не Lottie,
+    ///     анимация не прошла проверку, не разобралась, не нарисовала ничего видимого, не
+    ///     отрисовалась или не уложилась в бюджет времени или памяти; временная - если все слоты
+    ///     отрисовки заняты.
     /// </returns>
-    Result<RenderedAnimation> Render(byte[] content);
+    Task<MediaOperationResult<RenderedAnimation>> RenderAsync(byte[] content, CancellationToken cancellationToken);
 }

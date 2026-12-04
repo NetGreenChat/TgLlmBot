@@ -16,26 +16,39 @@ public partial class TypingStatusService : ITypingStatusService
         _logger = logger;
     }
 
-    public TypingScope StartTyping(long chatId)
+    public TypingScope StartTyping(long chatId, int? messageThreadId = null)
     {
         var requestId = Guid.NewGuid();
-        Enqueue(chatId, requestId, true);
-        return new(() => Enqueue(chatId, requestId, false));
+        Enqueue(new(chatId, requestId, true, messageThreadId));
+        return new(() => Enqueue(new(chatId, requestId, false, messageThreadId)));
     }
 
-    private void Enqueue(long chatId, Guid requestId, bool isTyping)
+    private void Enqueue(TypingCommand command)
     {
-        if (!_queues.TryEnqueue(chatId, new(chatId, requestId, isTyping)))
+        if (_queues.TryEnqueue(command.ChatId, command))
         {
-            // Очереди без потолка, так что сюда попадает только чат без очереди или остановка
-            // приложения. Молча терять именно выключение нельзя: чат останется печатать
-            Log.CommandNotEnqueued(_logger, chatId, isTyping);
+            return;
         }
+
+        if (_queues.IsCompleted)
+        {
+            // Приложение останавливается: очереди закрыты, воркеры печати остановлены, а статус
+            // "печатает" Telegram погасит сам через несколько секунд - предупреждать не о чем
+            Log.CommandSkippedOnShutdown(_logger, command.ChatId, command.IsTyping);
+            return;
+        }
+
+        // Очереди без потолка, так что сюда попадает только чат без очереди. Молча терять
+        // именно выключение нельзя: чат останется печатать
+        Log.CommandNotEnqueued(_logger, command.ChatId, command.IsTyping);
     }
 
     private static partial class Log
     {
         [LoggerMessage(Level = LogLevel.Warning, Message = "There is no active typing status queue for chat {ChatId}, typing={IsTyping} skipped")]
         public static partial void CommandNotEnqueued(ILogger logger, long chatId, bool isTyping);
+
+        [LoggerMessage(Level = LogLevel.Debug, Message = "Typing status queues are completed (application is stopping), typing={IsTyping} for chat {ChatId} skipped")]
+        public static partial void CommandSkippedOnShutdown(ILogger logger, long chatId, bool isTyping);
     }
 }

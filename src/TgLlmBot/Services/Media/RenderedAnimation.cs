@@ -6,13 +6,16 @@ namespace TgLlmBot.Services.Media;
 ///     Кадры, вырезанные из анимации, вместе с таймингом исходника.
 /// </summary>
 /// <remarks>
-///     Тайминг нужен не для красоты: vLLM подставляет его в промпт как метки времени вида mm:ss
-///     перед каждым кадром, и без него модель не поймёт, кадры сняты за секунду или за минуту.
+///     Из кадров собирается видеофайл (<see cref="MjpegAviWriter" />), и тайминг нужен не для
+///     красоты: частота кадров видео - это число кадров, делённое на длительность исходной
+///     анимации, и без неё модель не поймёт, кадры сняты за секунду или за минуту.
 /// </remarks>
 public sealed class RenderedAnimation
 {
     public RenderedAnimation(
         byte[][] frames,
+        int frameWidth,
+        int frameHeight,
         double sourceFps,
         int[] sourceFrameIndices,
         int sourceFrameCount,
@@ -21,9 +24,11 @@ public sealed class RenderedAnimation
         ArgumentNullException.ThrowIfNull(frames);
         ArgumentNullException.ThrowIfNull(sourceFrameIndices);
         ArgumentOutOfRangeException.ThrowIfZero(frames.Length);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameWidth);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameHeight);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sourceFps);
-        // Требования vLLM к метаданным: индекс на каждый отправленный кадр,
-        // и кадров в исходнике не меньше, чем отправлено
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(sourceDuration, TimeSpan.Zero);
+        // Индекс на каждый кадр, и кадров в исходнике не меньше, чем вырезано
         if (sourceFrameIndices.Length != frames.Length)
         {
             throw new ArgumentException("Frame indices count must match frames count.", nameof(sourceFrameIndices));
@@ -31,6 +36,8 @@ public sealed class RenderedAnimation
 
         ArgumentOutOfRangeException.ThrowIfLessThan(sourceFrameCount, frames.Length);
         Frames = frames;
+        FrameWidth = frameWidth;
+        FrameHeight = frameHeight;
         SourceFps = sourceFps;
         SourceFrameIndices = sourceFrameIndices;
         SourceFrameCount = sourceFrameCount;
@@ -38,9 +45,19 @@ public sealed class RenderedAnimation
     }
 
     /// <summary>
-    ///     Кадры в JPEG в порядке воспроизведения.
+    ///     Кадры в JPEG в порядке воспроизведения, равномерно по всей длине анимации.
     /// </summary>
     public byte[][] Frames { get; }
+
+    /// <summary>
+    ///     Ширина кадра в пикселях.
+    /// </summary>
+    public int FrameWidth { get; }
+
+    /// <summary>
+    ///     Высота кадра в пикселях.
+    /// </summary>
+    public int FrameHeight { get; }
 
     /// <summary>
     ///     Частота кадров исходной анимации.
@@ -48,7 +65,7 @@ public sealed class RenderedAnimation
     public double SourceFps { get; }
 
     /// <summary>
-    ///     Номера отправляемых кадров в исходной анимации: из них модель получает метки времени.
+    ///     Номера вырезанных кадров в исходной анимации.
     /// </summary>
     public int[] SourceFrameIndices { get; }
 
@@ -58,7 +75,7 @@ public sealed class RenderedAnimation
     public int SourceFrameCount { get; }
 
     /// <summary>
-    ///     Длительность исходной анимации.
+    ///     Длительность исходной анимации - она же длительность собранного из кадров видео.
     /// </summary>
     public TimeSpan SourceDuration { get; }
 }

@@ -11,5 +11,7 @@ public class DbChatLimitsEntityTypeConfiguration : IEntityTypeConfiguration<DbCh
     {
         ArgumentNullException.ThrowIfNull(builder);
         builder.HasKey(x => x.ChatId);
+        // Идентификатор чата приходит из Telegram, генерировать его базе незачем
+        builder.Property(x => x.ChatId).ValueGeneratedNever();
     }
 }

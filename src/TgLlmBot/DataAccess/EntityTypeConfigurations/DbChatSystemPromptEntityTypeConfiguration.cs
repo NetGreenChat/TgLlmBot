@@ -11,6 +11,8 @@ public class DbChatSystemPromptEntityTypeConfiguration : IEntityTypeConfiguratio
     {
         ArgumentNullException.ThrowIfNull(builder);
         builder.HasKey(x => x.ChatId);
+        // Идентификатор чата приходит из Telegram, генерировать его базе незачем
+        builder.Property(x => x.ChatId).ValueGeneratedNever();
         builder.Property(x => x.Prompt).HasMaxLength(4096);
     }
 }

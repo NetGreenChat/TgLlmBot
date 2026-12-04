@@ -76,6 +76,36 @@ public class DbChatMessageMedia
     public bool IsAnimated { get; set; }
 
     /// <summary>
+    ///     Размер основного файла в байтах, как его сообщил Telegram. Пусто, если Telegram размер не прислал.
+    /// </summary>
+    /// <remarks>
+    ///     По нему заранее, без скачивания, понятно, что файл не отдаст Bot API (больше 20 МБ)
+    ///     или что он не влезет в запрос к модели.
+    /// </remarks>
+    public long? FileSize { get; set; }
+
+    /// <summary>
+    ///     Имя файла - у документов и аудио.
+    /// </summary>
+    public string? FileName { get; set; }
+
+    /// <summary>
+    ///     MIME-тип файла, как его сообщил Telegram.
+    /// </summary>
+    public string? MimeType { get; set; }
+
+    /// <summary>
+    ///     Длительность в секундах - у видео, гифок, аудио и голосовых сообщений.
+    /// </summary>
+    public int? Duration { get; set; }
+
+    /// <summary>
+    ///     Сколько раз вложение уже брались описывать. Счётчик растёт до начала работы - и если
+    ///     обработка уронит процесс, после рестарта вложение не будет перезапускаться бесконечно.
+    /// </summary>
+    public int Attempts { get; set; }
+
+    /// <summary>
     ///     Состояние обработки.
     /// </summary>
     public DbMediaRecognitionStatus Status { get; set; }

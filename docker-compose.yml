@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tgbot
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      # Начиная с postgres:18 данные лежат в подкаталоге версии внутри /var/lib/postgresql
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d tgbot" ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  bot:
+    build: .
+    # Бот падает при недоступном Postgres или MCP на старте - перезапуск поднимает его снова
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DataAccess__PostgresConnectionString: Host=postgres;Port=5432;Database=tgbot;Username=postgres;Password=${POSTGRES_PASSWORD:-postgres};
+
+volumes:
+  postgres-data:

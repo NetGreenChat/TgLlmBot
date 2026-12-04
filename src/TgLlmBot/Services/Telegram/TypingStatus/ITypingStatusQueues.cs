@@ -20,6 +20,11 @@ public interface ITypingStatusQueues
     IReadOnlyDictionary<long, ChannelReader<TypingCommand>> Readers { get; }
 
     /// <summary>
+    ///     Очереди уже завершены (<see cref="Complete" />): приложение останавливается.
+    /// </summary>
+    bool IsCompleted { get; }
+
+    /// <summary>
     ///     Помещает команду в очередь её чата.
     /// </summary>
     /// <returns>
@@ -28,7 +33,12 @@ public interface ITypingStatusQueues
     bool TryEnqueue(long chatId, TypingCommand command);
 
     /// <summary>
-    ///     Завершает все очереди - новые команды больше не принимаются, уже поставленные будут дочитаны.
+    ///     Завершает все очереди - новые команды больше не принимаются.
     /// </summary>
+    /// <remarks>
+    ///     Вызывается при остановке приложения. Уже поставленные команды не дочитываются: воркеры
+    ///     останавливаются по токену остановки, и всё, что осталось в очереди, отбрасывается.
+    ///     Статус «печатает» Telegram гасит сам через несколько секунд.
+    /// </remarks>
     void Complete();
 }

@@ -1,5 +1,6 @@
 using System;
 using TgLlmBot.Configuration.Options.Mcp;
+using TgLlmBot.Configuration.Options.Validation;
 
 namespace TgLlmBot.Configuration.TypedConfiguration.Mcp;
 
@@ -29,6 +30,14 @@ public class McpGithubConfiguration
             throw new ArgumentException(
                 "The Github MCP is enabled but no personal access token is configured. "
                 + "Set Mcp:Github:PersonalAccessToken (e.g. via User Secrets) or disable Mcp:Github:Enabled.",
+                nameof(options));
+        }
+
+        if (ConfigurationPlaceholders.IsPlaceholder(options.PersonalAccessToken))
+        {
+            throw new ArgumentException(
+                "The Github MCP is enabled but Mcp:Github:PersonalAccessToken still holds a placeholder from the sample settings. "
+                + "Set a real token (e.g. via User Secrets) or disable Mcp:Github:Enabled.",
                 nameof(options));
         }
 

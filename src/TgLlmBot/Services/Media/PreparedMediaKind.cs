@@ -11,12 +11,8 @@ public enum PreparedMediaKind
     Image = 1,
 
     /// <summary>
-    ///     Файл видео целиком: на кадры его разложит уже сервер модели.
+    ///     Файл видео целиком: на кадры его разложит уже сервер модели. Сюда же относится видео,
+    ///     собранное из кадров анимированного стикера (<see cref="PreparedMedia.RenderedVideo" />).
     /// </summary>
-    VideoFile = 2,
-
-    /// <summary>
-    ///     Цепочка кадров, отрендеренных из анимации у себя.
-    /// </summary>
-    RenderedFrames = 3
+    VideoFile = 2
 }

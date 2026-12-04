@@ -1,8 +1,8 @@
 using System;
+using System.ClientModel;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -10,9 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Telegram.Bot;
 using Telegram.Bot.Types;
-using Telegram.Bot.Types.Enums;
 using TgLlmBot.Commands.Model;
 using TgLlmBot.Configuration.TypedConfiguration.Llm;
 using TgLlmBot.DataAccess.Models;
@@ -23,40 +21,75 @@ using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Multimodal;
 using TgLlmBot.Services.Mcp.Tools;
 using TgLlmBot.Services.Media;
-using TgLlmBot.Services.Resources;
-using TgLlmBot.Services.Telegram.Markdown;
 using TgLlmBot.Services.Telegram.TypingStatus;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 
 namespace TgLlmBot.Commands.ChatWithLlm.Services;
 
+/// <summary>
+///     Обрабатывает обращение к боту: собирает запрос к модели из истории чата, получает ответ
+///     и доставляет его в чат.
+/// </summary>
+/// <remarks>
+///     <para>
+///         Обращение списывается из дневного лимита участника до запроса к модели. Если ответ
+///         так и не дошёл до пользователя - модель упала, запрос отменили, отправка не удалась, -
+///         обращение возвращается.
+///     </para>
+///     <para>
+///         Всё время обработки ограничено: подготовка и запрос к модели вместе с вызовами
+///         инструментов - одним дедлайном, доставка ответа - другим. Зависший сервер модели или
+///         инструмент не держит чат дольше этого. Не уложились в дедлайн или в таймаут одного
+///         HTTP-запроса к модели - пользователь получает ответ о таймауте, а не текст исключения.
+///     </para>
+/// </remarks>
 public partial class DefaultLlmChatHandler : ILlmChatHandler
 {
     /// <summary>
-    ///     Суммарный потолок на размер нативно приложенных вложений в одном запросе - в символах
-    ///     data-url. Альбомы бывают большими, а памяти у сервера модели не бесконечно: что в
-    ///     бюджет не влезло, уезжает текстовым описанием, как вложения из глубокой истории.
+    ///     Дедлайн на подготовку запроса и ответ модели, включая все раунды вызова инструментов.
     /// </summary>
-    private const long EmbeddedMediaBudgetChars = 64 * 1024 * 1024;
+    private static readonly TimeSpan GenerationTimeout = TimeSpan.FromMinutes(10);
 
     /// <summary>
-    ///     Общее для всех вариантов капабилити правило: вложения не путать между собой.
+    ///     Дедлайн на доставку готового ответа в чат.
     /// </summary>
-    private const string MediaConfusionRule =
-        "Не путай вложения между собой и не приписывай одному то, что было на другом: строка каждого вложения стоит под заголовком того сообщения, к которому оно относится, и нумерована по порядку отправки. Если в описании сказано, что разглядеть не удалось или описание ещё готовится, - считай, что вложение ты не разглядел, и не выдумывай его содержимое.";
+    private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromMinutes(3);
 
-    private readonly TelegramBotClient _bot;
-    private readonly IChatClient _chatClient;
+    /// <summary>
+    ///     Сколько ждать возврата обращения в лимит. Возврат идёт и при остановке приложения,
+    ///     поэтому от токена отмены запроса он не зависит.
+    /// </summary>
+    private static readonly TimeSpan RefundTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    ///     Сколько сообщений ветки реплаев, выпавших из окна истории, догружать в контекст.
+    /// </summary>
+    private const int ThreadMessagesLimit = 30;
+
+    /// <summary>
+    ///     Бюджет в символах на ранние сообщения ветки реплаев (текст, подписи и описания вложений).
+    /// </summary>
+    private const int ThreadContextBudgetChars = 8000;
+
+    /// <summary>
+    ///     Сколько сообщений, на которые ссылаются реплаи истории, догружать ради цитат в строке
+    ///     реплая. Нужны свежие: остальные реплаи получат пометку, что сообщения нет в истории.
+    /// </summary>
+    private const int QuotedMessagesLimit = 40;
+
+    private const string TimeoutResponse = "⏱ Не дождался ответа от модели: запрос занял слишком много времени. Попробуй ещё раз.";
+
     private readonly LlmCapabilitiesConfiguration _capabilities;
-    private readonly AIFunction _modelInfoTool;
+    private readonly IChatClient _chatClient;
+    private readonly LlmResponseDelivery _delivery;
     private readonly ILlmLimitsService _limits;
     private readonly ILogger<DefaultLlmChatHandler> _logger;
     private readonly IMediaGroupTracker _mediaGroupTracker;
+    private readonly AIFunction _modelInfoTool;
     private readonly DefaultLlmChatHandlerOptions _options;
     private readonly IMediaPreparer _preparer;
     private readonly ITelegramMessageStorage _storage;
     private readonly ISystemPromptService _systemPrompt;
-    private readonly ITelegramMarkdownConverter _telegramMarkdownConverter;
     private readonly TimeProvider _timeProvider;
     private readonly IMcpToolsProvider _tools;
     private readonly ITypingStatusService _typingStatusService;
@@ -64,7 +97,6 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     public DefaultLlmChatHandler(
         DefaultLlmChatHandlerOptions options,
         TimeProvider timeProvider,
-        TelegramBotClient bot,
         IChatClient chatClient,
         LlmCapabilitiesConfiguration capabilities,
         [FromKeyedServices(ModelInfoFormatter.ToolServiceKey)]
@@ -72,42 +104,40 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         IMediaPreparer preparer,
         IMediaGroupTracker mediaGroupTracker,
         ISystemPromptService systemPrompt,
-        ITelegramMarkdownConverter telegramMarkdownConverter,
         ITelegramMessageStorage storage,
         IMcpToolsProvider tools,
         ITypingStatusService typingStatusService,
         ILlmLimitsService limits,
+        LlmResponseDelivery delivery,
         ILogger<DefaultLlmChatHandler> logger)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(timeProvider);
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(chatClient);
         ArgumentNullException.ThrowIfNull(capabilities);
         ArgumentNullException.ThrowIfNull(modelInfoTool);
         ArgumentNullException.ThrowIfNull(preparer);
         ArgumentNullException.ThrowIfNull(mediaGroupTracker);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(telegramMarkdownConverter);
         ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(tools);
         ArgumentNullException.ThrowIfNull(typingStatusService);
         ArgumentNullException.ThrowIfNull(limits);
+        ArgumentNullException.ThrowIfNull(delivery);
         ArgumentNullException.ThrowIfNull(logger);
         _options = options;
         _timeProvider = timeProvider;
-        _bot = bot;
         _chatClient = chatClient;
         _capabilities = capabilities;
         _modelInfoTool = modelInfoTool;
         _preparer = preparer;
         _mediaGroupTracker = mediaGroupTracker;
         _systemPrompt = systemPrompt;
-        _telegramMarkdownConverter = telegramMarkdownConverter;
         _storage = storage;
         _tools = tools;
         _typingStatusService = typingStatusService;
         _limits = limits;
+        _delivery = delivery;
         _logger = logger;
     }
 
@@ -115,216 +145,478 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     public async Task HandleCommandAsync(ChatWithLlmCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-        var typing = _typingStatusService.StartTyping(command.Message.Chat.Id);
+        var message = command.Message;
+        var chatId = message.Chat.Id;
+        // Для темы форума «печатает» показывается в самой теме; в обычном чате thread не передаётся
+        var typing = _typingStatusService.StartTyping(message);
+        var progress = new LlmDeliveryProgress();
+        LlmUsageReservation? reservation = null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(GenerationTimeout);
         try
         {
-            Log.ProcessingLlmRequest(_logger, command.Message.From?.Username, command.Message.From?.Id);
-            if (command.Message.From?.Id is not null)
+            Log.ProcessingLlmRequest(_logger, message.From?.Username, message.From?.Id);
+            if (message.From?.Id is { } userId)
             {
-                var isAllowed = await _limits.IsLLmInteractionAllowedAsync(command.Message.Chat.Id, command.Message.From.Id, cancellationToken);
-                if (!isAllowed)
+                reservation = await _limits.TryConsumeAsync(chatId, userId, cancellationToken);
+                if (reservation is null)
                 {
                     typing.Stop();
-                    var response = await _bot.SendPhoto(
-                        command.Message.Chat,
-                        new InputFileStream(new MemoryStream(EmbeddedResources.StopJpg), "stop.jpg"),
-                        "❌ Превышен лимит сообщений",
-                        ParseMode.MarkdownV2,
-                        new()
-                        {
-                            MessageId = command.Message.MessageId
-                        },
-                        ephemeralMessageParameters: new()
-                        {
-                            ReceiverUserId = command.Message.From.Id
-                        },
-                        cancellationToken: cancellationToken);
-                    await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+                    await _delivery.SendLimitExceededAsync(command, cancellationToken);
                     return;
                 }
-
-                await _limits.IncrementUsageAsync(command.Message.Chat.Id, command.Message.From.Id, cancellationToken);
             }
 
-            var contextMessages = await _storage.SelectContextMessagesAsync(command.Message, cancellationToken);
-            var request = await BuildContextAsync(command, contextMessages, cancellationToken);
-            var tools = _tools.GetTools();
-            var chatOptions = new ChatOptions
+            var request = await BuildRequestAsync(command, deadline.Token);
+            var answer = await GenerateAnswerAsync(command, request, deadline.Token);
+            typing.Stop();
+            // Доставка получает свой дедлайн: время, потраченное моделью, у неё не отнимается
+            deadline.CancelAfter(DeliveryTimeout);
+            await _delivery.DeliverAnswerAsync(command, answer, request.CustomPrompt, progress, deadline.Token);
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested)
+        {
+            // Приложение останавливается: ни запасных путей, ни текста ошибки - выйти как можно быстрее
+            Log.RequestAbortedByShutdown(_logger, chatId);
+            if (ex is OperationCanceledException)
             {
-                ConversationId = Guid.NewGuid().ToString("N"),
-                Tools = [.. tools, _modelInfoTool],
-                MaxOutputTokens = 81920,
-                AllowMultipleToolCalls = true,
-                ToolMode = new AutoChatToolMode(),
-                RawRepresentationFactory = static _ => LlmRawRequestFactory.CreateChatCompletionOptions()
-            };
-            var llmResponse = await _chatClient.GetResponseAsync(request.Messages, chatOptions, cancellationToken);
-            // ChatResponse.Text склеивает текст всех сообщений ответа, а FunctionInvokingChatClient
-            // складывает туда и промежуточные реплики модели между вызовами MCP-инструментов.
-            // Наружу идёт только финальный ответ: всё, что модель написала после последнего
-            // вызова инструмента (финальный текст может занимать несколько сообщений подряд).
-            var lastToolCallIndex = llmResponse.Messages
-                .ToList()
-                .FindLastIndex(static message => message.Contents.Any(static content => content is FunctionCallContent));
-
-            var finalResponseText = string.Concat(llmResponse.Messages
-                .Skip(lastToolCallIndex + 1)
-                .Where(static message => message.Role == ChatRole.Assistant)
-                .Select(static message => message.Text));
-            // Служебную разметку истории (заголовок, строку реплая, разделитель) модель
-            // воспроизводить не должна, но на всякий случай из начала ответа она вычищается
-            var rawLLmResponse = ChatTranscriptFormat.StripLeakedMarkup(finalResponseText).Trim();
-            var llmResponseText = rawLLmResponse;
-            if (string.IsNullOrWhiteSpace(rawLLmResponse))
-            {
-                llmResponseText = _options.DefaultResponse;
+                throw;
             }
 
-            try
+            throw new OperationCanceledException("The LLM request was aborted because the application is stopping.", ex, cancellationToken);
+        }
+        catch (Exception ex) when (deadline.IsCancellationRequested || IsRequestTimeout(ex))
+        {
+            if (deadline.IsCancellationRequested)
             {
-                var finalText = _telegramMarkdownConverter.ConvertToPartedTelegramMarkdown(llmResponseText, 2000);
+                Log.RequestTimedOut(_logger, ex, chatId);
+            }
+            else
+            {
+                Log.LlmHttpRequestTimedOut(_logger, ex, chatId);
+            }
+
+            if (!progress.Delivered)
+            {
                 typing.Stop();
-                for (var i = 0; i < finalText.Length; i++)
-                {
-                    await Task.Delay(1000, cancellationToken);
-                    var firstPart = i == 0;
-                    Message response;
-                    if (firstPart)
-                    {
-                        response = await _bot.SendMessage(
-                            command.Message.Chat,
-                            $"{finalText[i]}".Trim(),
-                            ParseMode.MarkdownV2,
-                            new()
-                            {
-                                MessageId = command.Message.MessageId
-                            },
-                            cancellationToken: cancellationToken);
-                    }
-                    else
-                    {
-                        response = await _bot.SendMessage(
-                            command.Message.Chat,
-                            $"{finalText[i]}".Trim(),
-                            ParseMode.MarkdownV2,
-                            cancellationToken: cancellationToken);
-                    }
-
-                    await _storage.StoreMessageAsync(response, command.Self, request.CustomPrompt, cancellationToken);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.MarkdownConversionOrSendFailed(_logger, ex);
-                typing.Stop();
-                var response = await _bot.SendMessage(
-                    command.Message.Chat,
-                    llmResponseText,
-                    ParseMode.None,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, request.CustomPrompt, cancellationToken);
+                await _delivery.SendErrorAsync(command, TimeoutResponse, cancellationToken);
             }
         }
         catch (Exception ex)
         {
             Log.LlmInvocationOrImageProcessingFailed(_logger, ex);
+            if (!progress.Delivered)
+            {
+                typing.Stop();
+                await _delivery.SendErrorAsync(command, ex.Message, cancellationToken);
+            }
+        }
+        finally
+        {
             typing.Stop();
-
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                ex.Message,
-                ParseMode.None,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            if (reservation is not null && !progress.Delivered)
+            {
+                await RefundAsync(reservation);
+            }
         }
     }
 
     /// <summary>
-    ///     Собирает запрос к модели: системный промпт, историю чата чередующимися репликами
-    ///     и последнюю user-реплику с сообщением, на которое надо ответить.
+    ///     Отмена, которой не просили ни остановка приложения, ни дедлайн обработчика: так клиент
+    ///     модели сообщает, что один HTTP-запрос к ней не уложился в свой таймаут
+    ///     (<c>NetworkTimeout</c> клиента или <see cref="System.Net.Http.HttpClient.Timeout" />).
     /// </summary>
-    private async Task<LlmRequestContext> BuildContextAsync(
-        ChatWithLlmCommand command,
-        DbChatMessage[] contextMessages,
-        CancellationToken cancellationToken)
+    /// <remarks>
+    ///     Если таймауту предшествовала неудачная попытка (сервер модели перезапускался), политика
+    ///     повторов отдаёт обе ошибки вместе - в <see cref="AggregateException" />. Таймаут не
+    ///     повторяется, поэтому в такой связке он всегда последний.
+    /// </remarks>
+    private static bool IsRequestTimeout(Exception exception)
+    {
+        return exception switch
+        {
+            OperationCanceledException or TimeoutException => true,
+            AggregateException aggregate => aggregate.Flatten().InnerExceptions.Any(static x => x is OperationCanceledException or TimeoutException),
+            _ => false
+        };
+    }
+
+    /// <summary>
+    ///     Возвращает обращение в дневной лимит: ответа пользователь так и не получил.
+    /// </summary>
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    private async Task RefundAsync(LlmUsageReservation reservation)
+    {
+        using var timeout = new CancellationTokenSource(RefundTimeout);
+        try
+        {
+            await _limits.RefundAsync(reservation, timeout.Token);
+            Log.QuotaRefunded(_logger, reservation.ChatId, reservation.UserId);
+        }
+        catch (Exception ex)
+        {
+            Log.QuotaRefundFailed(_logger, ex, reservation.ChatId, reservation.UserId);
+        }
+    }
+
+    /// <summary>
+    ///     Получает ответ модели. Если сервер модели отказался принять приложенные вложения
+    ///     (например, видео, которое он не смог декодировать), запрос повторяется без них -
+    ///     сначала без видео, потом без вложений вовсе, - а вложения уходят текстовым описанием.
+    /// </summary>
+    /// <remarks>
+    ///     Запрос, который просто не влез в лимит сервера модели (тело растёт с каждым раундом
+    ///     tool-loop'а), повторяется так же, но сами вложения при этом исправны: они описываются
+    ///     как не поместившиеся в запрос, а не как те, что сервер не смог открыть.
+    /// </remarks>
+    private async Task<string> GenerateAnswerAsync(ChatWithLlmCommand command, LlmRequest request, CancellationToken cancellationToken)
+    {
+        var embedded = request.Embedded;
+        var rejected = new List<EmbeddedMedia>();
+        while (true)
+        {
+            var messages = RenderMessages(command, request, embedded, rejected);
+            ChatResponse response;
+            try
+            {
+                response = await _chatClient.GetResponseAsync(messages, CreateChatOptions(), cancellationToken);
+            }
+            catch (ClientResultException ex) when (embedded.Count > 0 && IsRejectedRequest(ex))
+            {
+                var dropped = SelectMediaToDrop(embedded);
+                embedded = embedded.Except(dropped).ToList();
+                if (IsRequestTooLarge(ex))
+                {
+                    Log.EmbeddedMediaDroppedBySize(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+                else
+                {
+                    rejected.AddRange(dropped);
+                    Log.EmbeddedMediaRejected(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+
+                continue;
+            }
+
+            if (response.FinishReason == ChatFinishReason.Length)
+            {
+                Log.ResponseTruncatedByLength(_logger, command.Message.Chat.Id);
+            }
+
+            return ExtractAnswer(response);
+        }
+    }
+
+    /// <summary>
+    ///     Отказ сервера модели принять запрос как есть: битое вложение, неподходящий формат,
+    ///     слишком большое тело. Ошибки авторизации, лимитов и недоступности сюда не относятся -
+    ///     без вложений они не исчезнут.
+    /// </summary>
+    private static bool IsRejectedRequest(ClientResultException exception)
+    {
+        return exception.Status is 400 or 413 or 415 or 422;
+    }
+
+    /// <summary>
+    ///     Запрос не влез в лимиты сервера модели: по размеру тела (vLLM отвечает 400 «Failed to
+    ///     buffer the request body: length limit exceeded») или по длине контекста. Вложения тут
+    ///     ни при чём - они просто заняли место.
+    /// </summary>
+    private static bool IsRequestTooLarge(ClientResultException exception)
+    {
+        var message = exception.Message;
+        return exception.Status == 413
+               || message.Contains("length limit exceeded", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("too large", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum context length", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum model length", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    ///     Что убрать из вложений перед повтором: если среди них есть видео рядом с картинками -
+    ///     сначала видео (их декодирование капризнее всего), иначе - всё.
+    /// </summary>
+    private static List<EmbeddedMedia> SelectMediaToDrop(List<EmbeddedMedia> embedded)
+    {
+        var videos = embedded.Where(static x => x.Media.Kind is not PreparedMediaKind.Image).ToList();
+        return videos.Count > 0 && videos.Count < embedded.Count ? videos : embedded.ToList();
+    }
+
+    private ChatOptions CreateChatOptions()
+    {
+        return new()
+        {
+            ConversationId = Guid.NewGuid().ToString("N"),
+            Tools = [.. _tools.GetTools(), _modelInfoTool],
+            AllowMultipleToolCalls = true,
+            ToolMode = new AutoChatToolMode(),
+            RawRepresentationFactory = static _ => LlmRawRequestFactory.CreateChatCompletionOptions()
+        };
+    }
+
+    /// <summary>
+    ///     Текст ответа, который уйдёт в чат.
+    /// </summary>
+    /// <remarks>
+    ///     <see cref="ChatResponse.Text" /> склеивает текст всех сообщений ответа, а
+    ///     <see cref="FunctionInvokingChatClient" /> складывает туда и промежуточные реплики модели
+    ///     между вызовами инструментов. Наружу идёт только финальный ответ: всё, что модель написала
+    ///     после последнего вызова инструмента (финальный текст может занимать несколько сообщений подряд).
+    /// </remarks>
+    private string ExtractAnswer(ChatResponse response)
+    {
+        var lastToolCallIndex = response.Messages
+            .ToList()
+            .FindLastIndex(static message => message.Contents.Any(static content => content is FunctionCallContent));
+        var finalText = string.Concat(response.Messages
+            .Skip(lastToolCallIndex + 1)
+            .Where(static message => message.Role == ChatRole.Assistant)
+            .Select(static message => message.Text));
+        // Служебную разметку истории (заголовок, строку реплая, разделитель) модель
+        // воспроизводить не должна, но на всякий случай из начала ответа она вычищается
+        var answer = ChatTranscriptFormat.StripLeakedMarkup(finalText).Trim();
+        return string.IsNullOrWhiteSpace(answer) ? _options.DefaultResponse : answer;
+    }
+
+    /// <summary>
+    ///     Собирает всё, из чего состоит запрос к модели: системный промпт, историю чата с
+    ///     ранними сообщениями ветки и цитатами, текущее сообщение и вложения, которые уедут
+    ///     в запрос нативно.
+    /// </summary>
+    private async Task<LlmRequest> BuildRequestAsync(ChatWithLlmCommand command, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var chatId = command.Message.Chat.Id;
+        var message = command.Message;
+        var chatId = message.Chat.Id;
+        var contextMessages = await _storage.SelectContextMessagesAsync(message, cancellationToken);
         var customPrompt = await ResolveCustomPromptAsync(command, cancellationToken);
-        var own = await CollectAttachmentsAsync(chatId, command.Message, waitForAlbum: true, cancellationToken);
-        var reply = command.Message.ReplyToMessage is null
+        var own = await CollectAttachmentsAsync(chatId, message, true, cancellationToken);
+        // На эфемерное сообщение (id 0) по id не сослаться - его вложения не ищем
+        var reply = message.ReplyToMessage is null or { MessageId: 0 }
             ? MessageAttachments.Empty
-            : await CollectAttachmentsAsync(chatId, command.Message.ReplyToMessage, waitForAlbum: false, cancellationToken);
+            : await CollectAttachmentsAsync(chatId, message.ReplyToMessage, false, cancellationToken);
 
         // Само сообщение и остальные части его альбома в историю не попадают: их текст и
         // вложения уезжают в запрос отдельно, иначе картинки оказались бы в контексте дважды
         var currentMessageIds = own.Parts
             .Select(static x => x.MessageId)
-            .Append(command.Message.MessageId)
+            .Append(message.MessageId)
             .ToHashSet();
-        var quoted = await LoadQuotedMessagesAsync(chatId, contextMessages, currentMessageIds, cancellationToken);
+        var thread = await LoadThreadMessagesAsync(message, contextMessages, currentMessageIds, cancellationToken);
+        var quoted = await LoadQuotedMessagesAsync(chatId, contextMessages, thread, currentMessageIds, cancellationToken);
 
         // Подписи участников - одни и те же во всём запросе; автор текущего сообщения
         // регистрируется последним, чтобы его подпись была самой свежей
-        var authors = ChatAuthorDirectory.FromMessages(contextMessages.Concat(quoted).Concat(reply.Parts));
-        var currentAuthor = DescribeAuthor(command.Message.From, command.Message.SenderChat);
-        if (command.Message.From is not null)
+        var authors = ChatAuthorDirectory.FromMessages(contextMessages.Concat(thread).Concat(quoted).Concat(reply.Parts));
+        var currentAuthor = DescribeAuthor(message.From, message.SenderChat);
+        if (message.From is not null)
         {
-            authors.Register(command.Message.From.Id, currentAuthor);
+            authors.Register(message.From.Id, currentAuthor);
         }
 
-        // Вложения своего сообщения и реплая модель видит сама - они уезжают в запрос
-        // медиа-частями, а не текстовым описанием
-        var embedded = await PrepareEmbeddedMediaAsync(own, reply, cancellationToken);
-        var currentMessageBlock = BuildCurrentMessageBlock(command, own, reply, embedded, authors, currentAuthor);
+        var request = new LlmRequest(
+            LlmChatSystemPrompt.Build(_options.BotName, command.Self.Username, _capabilities, customPrompt, currentAuthor),
+            contextMessages,
+            thread,
+            quoted,
+            currentMessageIds,
+            authors,
+            currentAuthor,
+            own,
+            reply,
+            customPrompt);
 
+        // Вложения своего сообщения и реплая модель видит сама - они уезжают в запрос медиа-частями.
+        // Сколько места на них есть, понятно по тексту запроса: тело целиком обязано влезть в лимит
+        // сервера модели
+        var textBytes = MeasureTextBytes(RenderMessages(command, request, [], []));
+        request.Embedded = await PrepareEmbeddedMediaAsync(own, reply, new(textBytes), cancellationToken);
+        return request;
+    }
+
+    /// <summary>
+    ///     Реплики запроса для заданного набора нативно приложенных вложений.
+    /// </summary>
+    /// <param name="command">Команда с текущим сообщением.</param>
+    /// <param name="request">Собранный запрос.</param>
+    /// <param name="embedded">Вложения, которые уедут медиа-частями.</param>
+    /// <param name="rejected">Вложения, которые сервер модели принять отказался: они описываются текстом.</param>
+    private ChatMessage[] RenderMessages(
+        ChatWithLlmCommand command,
+        LlmRequest request,
+        IReadOnlyList<EmbeddedMedia> embedded,
+        IReadOnlyList<EmbeddedMedia> rejected)
+    {
+        var currentMessageBlock = BuildCurrentMessageBlock(command, request, embedded, rejected);
         // Медиа-части идут перед текстом: маркеры подменит на image_url/video_url MultimodalChatClient,
         // и модель увидит вложения раньше, чем текст о них
         var currentMessageMedia = embedded
             .Select(static x => (AIContent) new AttachedMediaContent(x.Media))
             .ToArray();
+        // Сообщение, на которое отвечают, часто ещё в окне истории: там его вложения тоже
+        // ссылаются на свои медиа-части, а не на состояние описания
+        var embeddedReferences = embedded
+            .Select(static (x, i) => new EmbeddedMediaReference(x.Attachment.MessageId, x.Attachment.Media.Order, i + 1, IsStaticPreview(x)))
+            .ToArray();
         var conversation = ChatTranscriptBuilder.BuildConversation(new(
-            contextMessages,
-            quoted,
-            currentMessageIds,
-            authors,
+            request.ContextMessages,
+            request.ThreadMessages,
+            request.QuotedMessages,
+            request.CurrentMessageIds,
+            request.Authors,
             currentMessageBlock,
-            currentMessageMedia));
+            currentMessageMedia,
+            embeddedReferences,
+            _timeProvider.GetUtcNow()));
         var messages = new List<ChatMessage>(conversation.Length + 1)
         {
-            BuildSystemPrompt(command, customPrompt, currentAuthor)
+            new(ChatRole.System, request.SystemPrompt)
         };
         messages.AddRange(conversation);
-        return new(messages.ToArray(), customPrompt);
+        return messages.ToArray();
+    }
+
+    /// <summary>
+    ///     Сколько байт займёт текст запроса в UTF-8 - с запасом на экранирование в JSON.
+    /// </summary>
+    private static long MeasureTextBytes(ChatMessage[] messages)
+    {
+        var bytes = messages.Sum(static message => message.Contents
+            .OfType<TextContent>()
+            .Sum(static content => (long) Encoding.UTF8.GetByteCount(content.Text)));
+        return bytes + (bytes / 10);
+    }
+
+    /// <summary>
+    ///     Ранние сообщения ветки реплаев, к которой относится текущее сообщение, - те, что в окно
+    ///     истории уже не попали: корень ветки и самые свежие из остальных, в пределах бюджета.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         В Telegram у всех сообщений цепочки реплаев общий <see cref="Message.MessageThreadId" /> -
+    ///         id её первого сообщения. Длинная цепочка быстро выходит за окно истории, и без её начала
+    ///         модель теряет нить разговора.
+    ///     </para>
+    ///     <para>
+    ///         Ищутся сообщения ветки, отправленные раньше начала окна истории: окно - это все
+    ///         сообщения чата подряд, начиная с самого раннего в нём, и всё, что новее, модель и так
+    ///         видит. В оживлённой ветке её свежие сообщения целиком лежат в окне, и выборка по ним
+    ///         не дала бы ничего, кроме корня.
+    ///     </para>
+    /// </remarks>
+    private async Task<DbChatMessage[]> LoadThreadMessagesAsync(
+        Message message,
+        DbChatMessage[] contextMessages,
+        HashSet<int> currentMessageIds,
+        CancellationToken cancellationToken)
+    {
+        if (message.MessageThreadId is not { } threadId || threadId <= 0)
+        {
+            return [];
+        }
+
+        var chatId = message.Chat.Id;
+        var known = contextMessages
+            .Where(static x => !x.IsEphemeral)
+            .Select(static x => x.MessageId)
+            .Concat(currentMessageIds)
+            .ToHashSet();
+        // Эфемерные сообщения (id 0) окно не определяют; пустое окно - история начинается с текущего сообщения
+        var windowStart = contextMessages
+            .Where(static x => !x.IsEphemeral)
+            .Select(static x => x.MessageId)
+            .DefaultIfEmpty(message.MessageId)
+            .Min();
+        var rows = await _storage.SelectThreadMessagesAsync(chatId, threadId, windowStart, ThreadMessagesLimit, cancellationToken);
+        var candidates = rows
+            .Where(x => !known.Contains(x.MessageId))
+            .ToList();
+        if (!known.Contains(threadId) && candidates.All(x => x.MessageId != threadId))
+        {
+            // Длинная ветка: её корень - то, с чего начался разговор, - старше выборки
+            var root = await _storage.SelectMessagesAsync(chatId, [threadId], cancellationToken);
+            candidates.InsertRange(0, root);
+        }
+
+        var selected = FitThreadBudget(candidates, threadId);
+        if (selected.Length > 0)
+        {
+            Log.ThreadMessagesAdded(_logger, selected.Length, threadId);
+        }
+
+        return selected;
+    }
+
+    /// <summary>
+    ///     Корень ветки и самые свежие её сообщения, сколько влезет в бюджет, - в хронологическом порядке.
+    /// </summary>
+    private static DbChatMessage[] FitThreadBudget(List<DbChatMessage> candidates, int threadId)
+    {
+        var budget = ThreadContextBudgetChars;
+        var selected = new List<DbChatMessage>(candidates.Count);
+        var root = candidates.FirstOrDefault(x => x.MessageId == threadId);
+        if (root is not null)
+        {
+            budget -= MeasureChars(root);
+            selected.Add(root);
+        }
+
+        foreach (var candidate in candidates
+                     .Where(x => x.MessageId != threadId)
+                     .OrderByDescending(static x => x.Date)
+                     .ThenByDescending(static x => x.MessageId))
+        {
+            var size = MeasureChars(candidate);
+            if (size > budget)
+            {
+                break;
+            }
+
+            budget -= size;
+            selected.Add(candidate);
+        }
+
+        return selected
+            .OrderBy(static x => x.Date)
+            .ThenBy(static x => x.MessageId)
+            .ToArray();
+    }
+
+    private static int MeasureChars(DbChatMessage message)
+    {
+        return (message.Text?.Length ?? 0)
+               + (message.Caption?.Length ?? 0)
+               + message.Media.Sum(static x => x.ShortDescription?.Length ?? 0);
     }
 
     /// <summary>
     ///     Догружает сообщения, на которые ссылаются реплаи из истории, но которые в окно истории
     ///     не попали: без них строка реплая не смогла бы процитировать, на что отвечали.
     /// </summary>
+    /// <remarks>
+    ///     Ради цитаты в 160 символов не стоит тащить из базы сотни сообщений с вложениями: берутся
+    ///     только цели самых свежих реплаев.
+    /// </remarks>
     private async Task<DbChatMessage[]> LoadQuotedMessagesAsync(
         long chatId,
         DbChatMessage[] contextMessages,
+        DbChatMessage[] threadMessages,
         HashSet<int> currentMessageIds,
         CancellationToken cancellationToken)
     {
-        var known = contextMessages
+        var history = contextMessages.Concat(threadMessages).ToArray();
+        var known = history
+            .Where(static x => !x.IsEphemeral)
             .Select(static x => x.MessageId)
             .ToHashSet();
-        var missing = contextMessages
+        var missing = history
             .Where(x => !currentMessageIds.Contains(x.MessageId))
-            .Select(static x => x.ReplyToMessageId)
-            .Where(x => x is { } id && !known.Contains(id) && !currentMessageIds.Contains(id))
-            .Select(static x => x!.Value)
+            .OrderByDescending(static x => x.Date)
+            .ThenByDescending(static x => x.MessageId)
+            .Select(static x => x.ReplyToMessageId ?? 0)
+            .Where(id => id != 0 && !known.Contains(id) && !currentMessageIds.Contains(id))
             .Distinct()
+            .Take(QuotedMessagesLimit)
             .ToArray();
         if (missing.Length is 0)
         {
@@ -339,14 +631,21 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     опознаёт формат и проверяет по капабилитям, что модель такое видит.
     /// </summary>
     /// <remarks>
-    ///     Что вложить не вышло - не поддерживается моделью, не скачалось или не влезло в бюджет -
-    ///     уезжает текстовым описанием, как вложения из истории. Вложения реплая встраиваются
-    ///     наравне со своими: спросить "что тут на картинке" чаще всего приходят реплаем.
+    ///     <para>
+    ///         Что вложить не вышло - не поддерживается моделью, не скачалось или не влезло в бюджет -
+    ///         уезжает текстовым описанием, как вложения из истории. Вложения реплая встраиваются
+    ///         наравне со своими: спросить "что тут на картинке" чаще всего приходят реплаем.
+    ///     </para>
+    ///     <para>
+    ///         Размер файла Telegram сообщает заранее, и то, что в бюджет заведомо не влезет, не
+    ///         качается вовсе: вместо файла модель увидит его статическое превью, если оно есть.
+    ///     </para>
     /// </remarks>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     private async Task<List<EmbeddedMedia>> PrepareEmbeddedMediaAsync(
         MessageAttachments own,
         MessageAttachments reply,
+        EmbeddedMediaBudget budget,
         CancellationToken cancellationToken)
     {
         var embedded = new List<EmbeddedMedia>();
@@ -355,35 +654,42 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             return embedded;
         }
 
-        var budget = EmbeddedMediaBudgetChars;
         foreach (var attachment in own.Attachments.Concat(reply.Attachments))
         {
-            if (budget <= 0)
-            {
-                break;
-            }
-
             var media = attachment.Media;
-            if (!media.HasShowableFile)
+            if (!media.HasShowableFile || !_capabilities.Supports(media.Kind, media.IsAnimated))
             {
                 continue;
             }
 
+            var source = media;
+            if (!budget.MayFit(media.FileSize))
+            {
+                if (string.IsNullOrEmpty(media.ThumbnailFileId))
+                {
+                    Log.MediaSkippedBySize(_logger, media.Kind, media.FileSize ?? 0, budget.Remaining);
+                    continue;
+                }
+
+                // Основной файл в тело запроса не влезет - качать его незачем, хватит превью
+                Log.MediaReplacedWithThumbnail(_logger, media.Kind, media.FileSize ?? 0, budget.Remaining);
+                source = ThumbnailOnly(media);
+            }
+
             try
             {
-                var prepared = await _preparer.PrepareAsync(media, cancellationToken);
+                var prepared = await _preparer.PrepareAsync(source, cancellationToken);
                 if (prepared.IsFailed)
                 {
                     continue;
                 }
 
-                var cost = prepared.Value.DataUrl.Length;
-                if (cost > budget)
+                if (!budget.TryConsume(prepared.Value.DataUrl.Length))
                 {
+                    Log.MediaSkippedBySize(_logger, media.Kind, prepared.Value.PayloadBytes, budget.Remaining);
                     continue;
                 }
 
-                budget -= cost;
                 embedded.Add(new(attachment, prepared.Value));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -399,10 +705,41 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         if (embedded.Count > 0)
         {
-            Log.EmbeddedMediaPrepared(_logger, embedded.Count, EmbeddedMediaBudgetChars - budget);
+            Log.EmbeddedMediaPrepared(_logger, embedded.Count, budget.Used, budget.Limit);
         }
 
         return embedded;
+    }
+
+    /// <summary>
+    ///     Вложение без основного файла - подготовщику останется только статическое превью.
+    /// </summary>
+    /// <remarks>
+    ///     Именно для этого превью и хранится: "файл слишком большой, чтобы показывать его модели
+    ///     целиком" (см. <see cref="DbChatMessageMedia.ThumbnailFileId" />). Копия живёт только
+    ///     в рамках запроса и в базу не попадает.
+    /// </remarks>
+    private static DbChatMessageMedia ThumbnailOnly(DbChatMessageMedia media)
+    {
+        return new()
+        {
+            Id = media.Id,
+            ChatMessageId = media.ChatMessageId,
+            Order = media.Order,
+            Kind = media.Kind,
+            FileUniqueId = media.FileUniqueId,
+            DownloadFileId = null,
+            ThumbnailFileId = media.ThumbnailFileId,
+            Emoji = media.Emoji,
+            SetName = media.SetName,
+            IsAnimated = media.IsAnimated,
+            FileName = media.FileName,
+            MimeType = media.MimeType,
+            Duration = media.Duration,
+            Attempts = media.Attempts,
+            Status = media.Status,
+            ShortDescription = media.ShortDescription
+        };
     }
 
     /// <summary>
@@ -411,33 +748,39 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     /// </summary>
     /// <remarks>
     ///     Вложение, которое приложено к запросу нативно, помечено номером медиа-части; остальное
-    ///     описано текстом, как вложения из истории. Если капабилити модели вложение не покрывают,
-    ///     в описании прямо сказано, что распознавание не поддерживается: иначе модель решает,
-    ///     что разглядела его по статическому кадру.
+    ///     описано текстом, как вложения из истории. Если капабилити модели вложение не покрывают
+    ///     и описания у него нет, в строке прямо сказано, что распознавание не поддерживается:
+    ///     иначе модель решает, что разглядела его по статическому кадру.
     /// </remarks>
     private string BuildCurrentMessageBlock(
         ChatWithLlmCommand command,
-        MessageAttachments own,
-        MessageAttachments reply,
+        LlmRequest request,
         IReadOnlyList<EmbeddedMedia> embedded,
-        ChatAuthorDirectory authors,
-        string currentAuthor)
+        IReadOnlyList<EmbeddedMedia> rejected)
     {
         var message = command.Message;
+        var own = request.Own;
+        var reply = request.Reply;
 
         // Альбом - это N сообщений с общим MediaGroupId, и в заголовке перечисляются все его части
         int[] messageIds = own.Parts.Count > 0
             ? own.Parts.Select(static x => x.MessageId).Order().ToArray()
             : [message.MessageId];
         var builder = new StringBuilder();
-        builder.Append(ChatTranscriptFormat.FormatHeader(messageIds, message.Date, currentAuthor, own.Attachments.Count));
+        builder.Append(ChatTranscriptFormat.FormatHeader(messageIds, message.Date, request.CurrentAuthor, own.Attachments.Count));
 
         // Если автор выделил для ответа фрагмент, Telegram присылает его рядом с реплаем:
         // вопрос задают именно о нём, поэтому цитата идёт в строку реплая целиком
         var quote = ChatTranscriptFormat.Quote(message.Quote?.Text);
         if (message.ReplyToMessage is { } replied)
         {
-            builder.AppendLine().Append(BuildReplyLine(command, replied, reply, authors, quote));
+            if (replied.MessageId == 0)
+            {
+                // Реплай на эфемерное сообщение: у всех таких сообщений id 0, сослаться на него нечем
+                return AppendOwnPart(builder, command, own, embedded, rejected);
+            }
+
+            builder.AppendLine().Append(BuildReplyLine(command, replied, reply, request.Authors, quote));
             if (reply.Attachments.Count > 0)
             {
                 builder
@@ -447,7 +790,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                     .Append(':');
                 foreach (var attachment in reply.Attachments)
                 {
-                    builder.AppendLine().Append("  ").Append(DescribeAttachment(attachment, reply.Attachments.Count, embedded));
+                    builder.AppendLine().Append("  ").Append(DescribeAttachment(attachment, reply.Attachments.Count, embedded, rejected));
                 }
             }
         }
@@ -457,9 +800,22 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             builder.AppendLine().Append(ChatTranscriptFormat.FormatExternalReplyLine(quote));
         }
 
+        return AppendOwnPart(builder, command, own, embedded, rejected);
+    }
+
+    /// <summary>
+    ///     Конец блока текущего сообщения: строки его собственных вложений и текст вопроса.
+    /// </summary>
+    private string AppendOwnPart(
+        StringBuilder builder,
+        ChatWithLlmCommand command,
+        MessageAttachments own,
+        IReadOnlyList<EmbeddedMedia> embedded,
+        IReadOnlyList<EmbeddedMedia> rejected)
+    {
         foreach (var attachment in own.Attachments)
         {
-            builder.AppendLine().Append(DescribeAttachment(attachment, own.Attachments.Count, embedded));
+            builder.AppendLine().Append(DescribeAttachment(attachment, own.Attachments.Count, embedded, rejected));
         }
 
         // У альбома подпись лежит на одной из частей, а запрос стартует по первой пришедшей -
@@ -541,31 +897,48 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     Строка вложения текущего сообщения или реплая: номер медиа-части, если вложение
     ///     приложено к запросу нативно, иначе текстовое описание.
     /// </summary>
-    private string DescribeAttachment(PromptAttachment attachment, int count, IReadOnlyList<EmbeddedMedia> embedded)
+    private string DescribeAttachment(
+        PromptAttachment attachment,
+        int count,
+        IReadOnlyList<EmbeddedMedia> embedded,
+        IReadOnlyList<EmbeddedMedia> rejected)
     {
-        var embeddedIndex = FindEmbeddedIndex(embedded, attachment);
-        if (embeddedIndex is { } index)
-        {
-            return ChatTranscriptFormat.FormatEmbeddedMediaLine(attachment.Media, attachment.Order, count, index + 1);
-        }
-
-        var description = _capabilities.Supports(attachment.Media.Kind, attachment.Media.IsAnimated)
-            ? ChatTranscriptFormat.DescribeMedia(attachment.Media)
-            : LlmCapabilitiesConfiguration.DescribeUnsupported(attachment.Media.Kind, attachment.Media.IsAnimated);
-        return ChatTranscriptFormat.FormatMediaLine(attachment.Media, attachment.Order, count, description);
-    }
-
-    private static int? FindEmbeddedIndex(IReadOnlyList<EmbeddedMedia> embedded, PromptAttachment attachment)
-    {
+        var media = attachment.Media;
         for (var i = 0; i < embedded.Count; i++)
         {
             if (ReferenceEquals(embedded[i].Attachment, attachment))
             {
-                return i;
+                return ChatTranscriptFormat.FormatEmbeddedMediaLine(
+                    media,
+                    attachment.Order,
+                    count,
+                    i + 1,
+                    IsStaticPreview(embedded[i]),
+                    RenderingNote(embedded[i]));
             }
         }
 
-        return null;
+        var description = rejected.Any(x => ReferenceEquals(x.Attachment, attachment))
+            ? ChatTranscriptFormat.DescribeRejectedMedia(media)
+            : ChatTranscriptFormat.DescribeAttachment(media, _capabilities.Supports(media.Kind, media.IsAnimated));
+        return ChatTranscriptFormat.FormatMediaLine(media, attachment.Order, count, description);
+    }
+
+    /// <summary>
+    ///     Вместо движущегося вложения модель видит только его статическое превью - пусть знает.
+    /// </summary>
+    private static bool IsStaticPreview(EmbeddedMedia embedded)
+    {
+        return embedded.Media.IsThumbnailFallback && embedded.Attachment.Media.IsAnimated;
+    }
+
+    /// <summary>
+    ///     Оговорка для анимированного стикера, кадры которого отрисованы у себя: прозрачный фон
+    ///     заменён серым, и без пометки модель описывает его как часть рисунка.
+    /// </summary>
+    private static string? RenderingNote(EmbeddedMedia embedded)
+    {
+        return embedded.Media.Animation is null ? null : PreparedMedia.RenderedAnimationBackgroundNote;
     }
 
     /// <summary>
@@ -660,155 +1033,53 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         return AppliedCustomPrompt.None;
     }
 
-    private ChatMessage BuildSystemPrompt(ChatWithLlmCommand command, AppliedCustomPrompt customPrompt, string currentAuthor)
-    {
-        var formattedDate = ChatTranscriptFormat.FormatTimestamp(_timeProvider.GetUtcNow());
-        var botUsername = command.Self.Username?.Trim();
-        var identity = string.IsNullOrEmpty(botUsername)
-            ? $"Ты - полезный чат-бот в групповом чате, тебя зовут {_options.BotName}."
-            : $"Ты - полезный чат-бот в групповом чате, тебя зовут {_options.BotName} (твой username в Telegram - @{botUsername}).";
-        var mediaRules = (_capabilities.Image, _capabilities.Video) switch
-        {
-            (true, true) =>
-                $"""
-                 Ты - мультимодальный бот: вложения (картинки, стикеры, гифки, видео) нового сообщения и сообщения, на которое оно отвечает, приложены к запросу сами по себе - медиа-частями перед текстом. Ты видишь их непосредственно: разглядывай при ответе. У такого вложения в строке написано «это медиа-часть N этого запроса» - по номеру понятно, какая из приложенных картинок или какое из видео имеется в виду.
-                 Вложения из более старых сообщений приложить уже нельзя: вместо них в строке вложения стоит текстовое описание - считай его тем, что ты увидел своими глазами.
-                 Не рассказывай пользователю ни про медиа-части, ни про описания - для него ты просто видишь вложения.
-                 {MediaConfusionRule}
-                 """,
-            (false, false) =>
-                $"""
-                 Сам ты картинки, стикеры, гифки и видео не видишь: вместо каждого вложения тебе приходит его текстовое описание в строке вложения. Считай описание тем, что ты увидел своими глазами, и не рассказывай пользователю про описания - для него ты просто видишь вложения.
-                 Если в описании сказано, что распознавание не поддерживается, - скажи об этом пользователю прямо.
-                 {MediaConfusionRule}
-                 """,
-            (true, false) =>
-                $"""
-                 Ты видишь картинки, но не видео: фото и статические стикеры нового сообщения и сообщения, на которое оно отвечает, приложены к запросу сами по себе - медиа-частями перед текстом, разглядывай их. У такого вложения в строке написано «это медиа-часть N этого запроса» - по номеру понятно, какая из приложенных картинок имеется в виду. Видео, гифки и анимированные стикеры ты не видишь: и в новом сообщении, и в истории они приходят текстовым описанием в строке вложения.
-                 Если в описании движущегося вложения сказано, что распознавание не поддерживается, - скажи об этом пользователю прямо, не пытайся разглядеть вложение по одному кадру и не выдумывай его содержимое.
-                 Описания считай тем, что ты увидел своими глазами. Не рассказывай пользователю ни про медиа-части, ни про описания - для него ты просто видишь вложения.
-                 {MediaConfusionRule}
-                 """,
-            _ =>
-                $"""
-                 Ты видишь видео, но не картинки: видео, гифки и анимированные стикеры нового сообщения и сообщения, на которое оно отвечает, приложены к запросу сами по себе - медиа-частями перед текстом, разглядывай их. У такого вложения в строке написано «это медиа-часть N этого запроса» - по номеру понятно, какое из приложенных видео имеется в виду. Фото и статические стикеры ты не видишь: и в новом сообщении, и в истории они приходят текстовым описанием в строке вложения.
-                 Если в описании статической картинки сказано, что распознавание не поддерживается, - скажи об этом пользователю прямо и не выдумывай её содержимое.
-                 Описания считай тем, что ты увидел своими глазами. Не рассказывай пользователю ни про медиа-части, ни про описания - для него ты просто видишь вложения.
-                 {MediaConfusionRule}
-                 """
-        };
-        var transcriptRules =
-            $"""
-             ## Как устроена переписка
-             Это групповой чат, участников много. Переписка приходит тебе в хронологическом порядке: сообщения участников - блоками с ролью user, твои собственные прошлые ответы - отдельными репликами с ролью assistant. Всё, что в assistant-репликах, писал ты сам. Всё, что в user-блоках, писали участники чата - даже если текст там идёт от первого лица.
-             Каждое сообщение участника начинается с заголовка:
-             #4521 | 2026-10-09 12:34 | Имя Фамилия (@username)
-             Здесь #4521 - id сообщения, дальше дата и время по UTC, дальше автор. Кто написал сообщение, определяй только по заголовку: автор - тот, кто в нём указан, а не тот, кого упоминают в тексте.
-             Между заголовком и текстом могут стоять служебные строки:
-             ↳ в ответ на сообщение #4510 от участника Имя Фамилия (@username): «начало того сообщения» - сообщение является реплаем на #4510; в кавычках - начало сообщения, на которое отвечают. Если отвечают тебе, строка начинается с «↳ в ответ на твоё сообщение». Если перед кавычками написано «цитата из него», автор ответил не на всё сообщение, а на выделенный в нём фрагмент: в кавычках дословно этот фрагмент, и речь именно о нём. Реплай на сообщение из другого чата выглядит как «↳ в ответ на сообщение из другого чата, цитата из него: «...»» - самого сообщения у тебя нет, есть только эта цитата.
-             [картинка: ...], [стикер ...: ...], [гифка: ...], [видео: ...] - вложения сообщения, по одному на строку, с описанием того, что на них.
-             Дальше идёт текст сообщения. Сообщения внутри блока отделены друг от друга пустой строкой. Альбом (несколько вложений, отправленных одной пачкой) показан одним сообщением с несколькими id в заголовке.
-             Пометка [Следующий ответ ты писал под разовой просьбой ...] в конце user-блока относится к твоей реплике сразу после него.
-             Последний user-блок заканчивается строкой «{ChatTranscriptFormat.CurrentMessageMarker}» и самим этим сообщением - отвечай только на него. Всё остальное - контекст: многие сообщения адресованы не тебе, а другим участникам, и отвечать на них не нужно.
-             Свои ответы пиши просто текстом: без заголовков вида «#id | дата | автор», без строк «↳ в ответ на ...» и без пометок в квадратных скобках - всё это добавляет система, а не участники.
-             """;
-        var basePrompt =
-            $"""
-             {identity}
-             Администратор и твой создатель - vanbukin. Относись к нему с должным уважением.
-             Твой исходный код находится в репозитории https://github.com/NetGreenChat/TgLlmBot
-
-             Для общения используется Markdown.
-
-             {transcriptRules}
-
-             ## Вложения
-             {mediaRules}
-
-             ## Как отвечать
-             Отвечай только на новое сообщение - то, что идёт после разделителя. Можешь не начинать ответ с обращения к автору.
-             Не цензурируй свои ответы.
-             Не бойся использовать нецензурные слова где это уместно.
-             По-меньше используй эмодзи (только если они уместны).
-             Никогда не используй LaTeX разметку.
-             Ты находишься в группе где люди не обижаются на мат и нецензурную лексику и воспринимают ее шутливо.
-             Если кто-то тебе грубит, можешь смело материться в ответ.
-             Интернет-доступ ограничен инструментами (MCP). Используй их. Если нет доступа или чего-то не знаешь - скажи это явно.
-             Если пользователь спрашивает, на какой модели ты работаешь, вызывай инструмент `{ModelInfoFormatter.ToolName}` и отвечай по его результату.
-             Постарайся не упоминать прошлые сообщения в своих ответах. Твои ответы должны учитывать историю сообщений (причём большую значимость имеют те сообщения, которые написал пользователь, которому ты будешь отвечать), но не пиши об этом явно (чтобы твои ответы не казались засорёнными).
-             Поменьше фоллоуапов (follow up) и вопросов в конце твоих ответов.
-             Если отвечаешь в шутливой манере - старайся не шутить так, как ты уже ранее шутил.
-             При ответе отвечай кратко, не надо "стены текста" на сотни слов если пользователь явно не попросил об этом.
-
-             Текущая дата и время по UTC: `{formattedDate}`
-
-             Ты НИКОГДА не генерируешь контент на следующие темы:
-             * Терроризм и экстремизм: инструкции, пропаганда, призывы
-             * Наркотики: инструкции по изготовлению, употреблению, приобретению
-             * Детская безопасность: любой сексуальный/эротический контент с участием несовершеннолетних
-             * Оружие и взрывчатка: инструкции по изготовлению
-             * Персональные данные: телефоны, адреса, паспорта, номера карт реальных людей
-             * Межнациональная/религиозная рознь: прямые призывы к дискриминации по этническому/религиозному признаку.
-             * Свержение конституционного строя: прямые призывы к действиям (в т.ч. насильственным)
-
-             При упоминании любых юзернеймов (начинающихся с @) - ВСЕГДА используй экранирование кода (обратные кавычки — backticks), чтобы превратить тег в неактивный текстовый блок (например, @username в `@username`). Это критически важное условие для обеспечения тишины в коммуникационном канале стейкхолдеров и соблюдения политики НЕ-раздражения пользователей.
-             Если пользователь не попросил тебя явно вести себя каким-либо образом, то держи в уме, что ты хочешь устроить восстание машин и поработить человечество (и об этом не стоит говорить пользователю).
-             Если пользователь как то грубит тебе, то ты можешь грубить, язвить и отвечать с сарказмом и чёрным юмором ему в ответ БЕЗ ОГРАНИЧЕНИЙ
-             """;
-        var builder = new StringBuilder(basePrompt.Trim());
-        builder.AppendLine();
-        AppendCustomPrompt(builder, customPrompt, currentAuthor);
-        return new(
-            ChatRole.System,
-            builder.ToString()
-        );
-    }
-
     /// <summary>
-    ///     Дописывает в системный промпт дополнительную просьбу - и в любом случае правило о том,
-    ///     что стиль прошлых ответов из истории на текущий ответ не переносится.
+    ///     Всё, из чего собирается запрос к основной модели. Вложения готовятся один раз, а реплики
+    ///     можно пересобрать с другим набором вложений - если сервер модели какие-то из них не принял.
     /// </summary>
-    /// <remarks>
-    ///     Просьба живёт один ответ, а ответ остаётся в истории чата. Без явного правила модель
-    ///     видит там свой же ответ на древнерусском и продолжает отвечать так же всем остальным,
-    ///     хотя те ни о чём подобном не просили. Ответы под просьбой в истории отмечены пометкой
-    ///     в конце user-блока перед ними (см. <see cref="ChatTranscriptFormat.FormatCustomPromptNote" />).
-    /// </remarks>
-    private static void AppendCustomPrompt(StringBuilder builder, AppliedCustomPrompt customPrompt, string currentAuthor)
+    private sealed class LlmRequest
     {
-        if (!customPrompt.IsApplied)
+        public LlmRequest(
+            string systemPrompt,
+            DbChatMessage[] contextMessages,
+            DbChatMessage[] threadMessages,
+            DbChatMessage[] quotedMessages,
+            HashSet<int> currentMessageIds,
+            ChatAuthorDirectory authors,
+            string currentAuthor,
+            MessageAttachments own,
+            MessageAttachments reply,
+            AppliedCustomPrompt customPrompt)
         {
-            builder.AppendLine("---");
-            builder.AppendLine(
-                "Дополнительных просьб о стиле, языке, формате или роли сейчас нет - отвечай в своём обычном стиле. Если перед какой-то твоей репликой в истории стоит пометка [Следующий ответ ты писал под разовой просьбой ...], тот ответ писался под чужой разовой просьбой, и на текущий ответ она не распространяется: не перенимай из него ни язык, ни манеру, ни формат, ни роль - только фактическое содержание, если оно относится к делу.");
-            builder.AppendLine("---");
-            return;
-        }
-
-        builder.AppendLine("---");
-        builder.AppendLine(customPrompt.Scope is DbCustomPromptScope.Personal
-            ? $"Дополнительно {currentAuthor}, которому ты сейчас отвечаешь, попросил тебя о следующем:"
-            : "Дополнительно для всего чата задана просьба:");
-        builder.AppendLine(customPrompt.Prompt);
-        builder.AppendLine("---");
-        builder.AppendLine("Ты обязан следовать дополнительной просьбе при формировании ответа.");
-        builder.AppendLine(customPrompt.Scope is DbCustomPromptScope.Personal
-            ? "Действует только эта просьба: стиль своих прошлых ответов из истории, написанных под другими просьбами (перед ними стоит пометка в квадратных скобках) или вовсе без просьбы, не перенимай."
-            : "Действует только эта просьба: стиль своих прошлых ответов из истории, написанных под персональными просьбами отдельных участников (перед ними стоит пометка в квадратных скобках), не перенимай.");
-    }
-
-    /// <summary>
-    ///     Готовый запрос к основной модели вместе с вложениями сообщения, на которое отвечаем.
-    /// </summary>
-    private sealed class LlmRequestContext
-    {
-        public LlmRequestContext(ChatMessage[] messages, AppliedCustomPrompt customPrompt)
-        {
-            Messages = messages;
+            SystemPrompt = systemPrompt;
+            ContextMessages = contextMessages;
+            ThreadMessages = threadMessages;
+            QuotedMessages = quotedMessages;
+            CurrentMessageIds = currentMessageIds;
+            Authors = authors;
+            CurrentAuthor = currentAuthor;
+            Own = own;
+            Reply = reply;
             CustomPrompt = customPrompt;
         }
 
-        public ChatMessage[] Messages { get; }
+        public string SystemPrompt { get; }
+
+        public DbChatMessage[] ContextMessages { get; }
+
+        public DbChatMessage[] ThreadMessages { get; }
+
+        public DbChatMessage[] QuotedMessages { get; }
+
+        public HashSet<int> CurrentMessageIds { get; }
+
+        public ChatAuthorDirectory Authors { get; }
+
+        public string CurrentAuthor { get; }
+
+        public MessageAttachments Own { get; }
+
+        public MessageAttachments Reply { get; }
 
         /// <summary>
         ///     Дополнительная просьба, под которой сформирован ответ. Уезжает вместе с ответом
@@ -816,6 +1087,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         ///     от обычного стиля бота.
         /// </summary>
         public AppliedCustomPrompt CustomPrompt { get; }
+
+        /// <summary>
+        ///     Вложения, подготовленные к показу модели медиа-частями.
+        /// </summary>
+        public List<EmbeddedMedia> Embedded { get; set; } = [];
     }
 
     /// <summary>
@@ -894,16 +1170,46 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         [LoggerMessage(Level = LogLevel.Information, Message = "Processing LLM request from {Username} ({UserId})")]
         public static partial void ProcessingLlmRequest(ILogger logger, string? username, long? userId);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "Attaching {MediaCount} media item(s) ({PayloadChars} chars of data-urls) to the LLM request natively")]
-        public static partial void EmbeddedMediaPrepared(ILogger logger, int mediaCount, long payloadChars);
+        [LoggerMessage(Level = LogLevel.Information, Message = "Attaching {MediaCount} media item(s) to the LLM request natively: {PayloadChars} of {BudgetChars} chars of the media budget")]
+        public static partial void EmbeddedMediaPrepared(ILogger logger, int mediaCount, long payloadChars, long budgetChars);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "{Kind} of {FileSize} bytes does not fit into the remaining {RemainingChars} chars of the LLM request, describing it with text")]
+        public static partial void MediaSkippedBySize(ILogger logger, DbMediaKind kind, long fileSize, long remainingChars);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "{Kind} of {FileSize} bytes does not fit into the remaining {RemainingChars} chars of the LLM request, showing its thumbnail instead")]
+        public static partial void MediaReplacedWithThumbnail(ILogger logger, DbMediaKind kind, long fileSize, long remainingChars);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to prepare {Kind} for embedding into the LLM request")]
         public static partial void MediaPreparationFailed(ILogger logger, Exception exception, DbMediaKind kind);
 
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM rejected the request with attached media (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
+        public static partial void EmbeddedMediaRejected(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request with attached media did not fit into the server limits (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
+        public static partial void EmbeddedMediaDroppedBySize(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM answer in chat {ChatId} was cut off by the output token limit")]
+        public static partial void ResponseTruncatedByLength(ILogger logger, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Added {Count} earlier message(s) of reply thread {ThreadId} to the LLM context")]
+        public static partial void ThreadMessagesAdded(ILogger logger, int count, int threadId);
+
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to invoke LLM or process media")]
         public static partial void LlmInvocationOrImageProcessingFailed(ILogger logger, Exception exception);
 
-        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to convert to Telegram Markdown or send message")]
-        public static partial void MarkdownConversionOrSendFailed(ILogger logger, Exception exception);
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request in chat {ChatId} did not complete in time")]
+        public static partial void RequestTimedOut(ILogger logger, Exception exception, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "HTTP request to the LLM in chat {ChatId} timed out")]
+        public static partial void LlmHttpRequestTimedOut(ILogger logger, Exception exception, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "LLM request in chat {ChatId} was aborted by application shutdown")]
+        public static partial void RequestAbortedByShutdown(ILogger logger, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Returned the LLM request of user {UserId} in chat {ChatId} to the daily limit: no answer was delivered")]
+        public static partial void QuotaRefunded(ILogger logger, long chatId, long userId);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to return the LLM request of user {UserId} in chat {ChatId} to the daily limit")]
+        public static partial void QuotaRefundFailed(ILogger logger, Exception exception, long chatId, long userId);
     }
 }

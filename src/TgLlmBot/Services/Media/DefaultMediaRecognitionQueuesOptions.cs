@@ -26,7 +26,8 @@ public class DefaultMediaRecognitionQueuesOptions
     public IReadOnlySet<long> ChatIds { get; }
 
     /// <summary>
-    ///     Максимальное количество ожидающих обработки заданий во фронте и в спине очереди одного чата.
+    ///     Сколько заданий может ждать обработки в очереди одного чата. Что не влезло, в очередь
+    ///     не ставится и дожидается следующего прохода подчистки.
     /// </summary>
     public int CapacityPerChat { get; }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations.Schema;
 
 namespace TgLlmBot.DataAccess.Models;
 
@@ -46,7 +47,36 @@ public class DbChatMessage
     }
 
     public Guid Id { get; set; }
+
+    /// <summary>
+    ///     Идентификатор сообщения в чате. У эфемерных сообщений Telegram всегда отдаёт 0 -
+    ///     их отличает <see cref="EphemeralMessageId" />.
+    /// </summary>
     public int MessageId { get; set; }
+
+    /// <summary>
+    ///     Идентификатор эфемерного сообщения - видимого только одному участнику чата. Telegram может
+    ///     переиспользовать его после того, как сообщение удалили или оно истекло, поэтому ключом
+    ///     сообщения он не служит.
+    /// </summary>
+    public int? EphemeralMessageId { get; set; }
+
+    /// <summary>
+    ///     Участник, которому было показано эфемерное сообщение.
+    /// </summary>
+    public long? EphemeralReceiverUserId { get; set; }
+
+    /// <summary>
+    ///     Эфемерное сообщение: видно только <see cref="EphemeralReceiverUserId" />, остальные
+    ///     участники чата его не видели.
+    /// </summary>
+    [NotMapped]
+    public bool IsEphemeral => MessageId == 0;
+
+    /// <summary>
+    ///     Когда сообщение в последний раз правили. Пусто, если его не правили.
+    /// </summary>
+    public DateTime? EditDate { get; set; }
     public long ChatId { get; set; }
     public int? MessageThreadId { get; set; }
     public int? ReplyToMessageId { get; set; }

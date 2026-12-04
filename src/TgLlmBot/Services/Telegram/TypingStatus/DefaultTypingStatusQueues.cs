@@ -8,6 +8,7 @@ namespace TgLlmBot.Services.Telegram.TypingStatus;
 public class DefaultTypingStatusQueues : ITypingStatusQueues
 {
     private readonly FrozenDictionary<long, Channel<TypingCommand>> _queues;
+    private volatile bool _isCompleted;
 
     public DefaultTypingStatusQueues(DefaultTypingStatusQueuesOptions options)
     {
@@ -35,6 +36,8 @@ public class DefaultTypingStatusQueues : ITypingStatusQueues
 
     public IReadOnlyDictionary<long, ChannelReader<TypingCommand>> Readers { get; }
 
+    public bool IsCompleted => _isCompleted;
+
     public bool TryEnqueue(long chatId, TypingCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -43,6 +46,8 @@ public class DefaultTypingStatusQueues : ITypingStatusQueues
 
     public void Complete()
     {
+        // Флаг - до закрытия каналов: кто не смог записать в закрытый канал, уже видит причину
+        _isCompleted = true;
         foreach (var channel in _queues.Values)
         {
             channel.Writer.TryComplete();

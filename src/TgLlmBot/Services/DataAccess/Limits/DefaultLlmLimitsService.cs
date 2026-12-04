@@ -25,64 +25,73 @@ public class DefaultLlmLimitsService : ILlmLimitsService
         _timeProvider = timeProvider;
     }
 
-    public async Task IncrementUsageAsync(long chatId, long userId, CancellationToken cancellationToken)
+    public async Task<LlmUsageReservation?> TryConsumeAsync(long chatId, long userId, CancellationToken cancellationToken)
     {
-        const string sql = $"""
-                            INSERT INTO "{nameof(BotDbContext.Usage)}" AS u ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}", "{nameof(DbChatUsage.Used)}")
-                            VALUES (@{nameof(DbChatUsage.ChatId)}, @{nameof(DbChatUsage.UserId)}, @{nameof(DbChatUsage.Date)}, 1)
-                            ON CONFLICT ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}") DO UPDATE SET "{nameof(DbChatUsage.Used)}" = u."{nameof(DbChatUsage.Used)}" + 1;
-                            """;
+        // Без лимита - просто считаем обращения
+        const string unlimitedSql = $"""
+                                     INSERT INTO "{nameof(BotDbContext.Usage)}" AS u ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}", "{nameof(DbChatUsage.Used)}")
+                                     VALUES (@{nameof(DbChatUsage.ChatId)}, @{nameof(DbChatUsage.UserId)}, @{nameof(DbChatUsage.Date)}, 1)
+                                     ON CONFLICT ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}")
+                                     DO UPDATE SET "{nameof(DbChatUsage.Used)}" = u."{nameof(DbChatUsage.Used)}" + 1
+                                     RETURNING u."{nameof(DbChatUsage.Used)}" AS "Value";
+                                     """;
+        // С лимитом - счётчик растёт, только пока не упёрся в лимит; иначе строка не вернётся
+        const string limitedSql = $"""
+                                   INSERT INTO "{nameof(BotDbContext.Usage)}" AS u ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}", "{nameof(DbChatUsage.Used)}")
+                                   VALUES (@{nameof(DbChatUsage.ChatId)}, @{nameof(DbChatUsage.UserId)}, @{nameof(DbChatUsage.Date)}, 1)
+                                   ON CONFLICT ("{nameof(DbChatUsage.ChatId)}", "{nameof(DbChatUsage.UserId)}", "{nameof(DbChatUsage.Date)}")
+                                   DO UPDATE SET "{nameof(DbChatUsage.Used)}" = u."{nameof(DbChatUsage.Used)}" + 1
+                                   WHERE u."{nameof(DbChatUsage.Used)}" < @Limit
+                                   RETURNING u."{nameof(DbChatUsage.Used)}" AS "Value";
+                                   """;
+        cancellationToken.ThrowIfCancellationRequested();
         await using (var asyncScope = _serviceScopeFactory.CreateAsyncScope())
         {
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             var date = _timeProvider.GetUtcNow().UtcDateTime.Date;
-            await dbContext.Database.ExecuteSqlRawAsync(
-                sql,
-                [
-                    new NpgsqlParameter($"{nameof(DbChatUsage.ChatId)}", chatId),
-                    new NpgsqlParameter($"{nameof(DbChatUsage.UserId)}", userId),
-                    new NpgsqlParameter($"{nameof(DbChatUsage.Date)}", date)
-                ],
-                cancellationToken);
+            var limit = await GetEffectiveLimitAsync(dbContext, chatId, userId, cancellationToken);
+            if (limit is 0)
+            {
+                return null;
+            }
+
+            var parameters = new[]
+            {
+                new NpgsqlParameter($"{nameof(DbChatUsage.ChatId)}", chatId),
+                new NpgsqlParameter($"{nameof(DbChatUsage.UserId)}", userId),
+                new NpgsqlParameter($"{nameof(DbChatUsage.Date)}", date),
+                new NpgsqlParameter("Limit", limit ?? 0)
+            };
+            var used = limit is null
+                ? await dbContext.Database.SqlQueryRaw<int>(unlimitedSql, parameters[..3]).ToListAsync(cancellationToken)
+                : await dbContext.Database.SqlQueryRaw<int>(limitedSql, parameters).ToListAsync(cancellationToken);
+            return used.Count is 0 ? null : new LlmUsageReservation(chatId, userId, date);
         }
     }
 
-    public async Task<bool> IsLLmInteractionAllowedAsync(long chatId, long userId, CancellationToken cancellationToken)
+    public async Task RefundAsync(LlmUsageReservation reservation, CancellationToken cancellationToken)
     {
-        await using var asyncScope = _serviceScopeFactory.CreateAsyncScope();
-
-        var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
-        var date = _timeProvider.GetUtcNow().UtcDateTime.Date;
-        var dbPersonalLimit = await dbContext.Limits.AsNoTracking()
-            .Where(x => x.UserId == userId && x.ChatId == chatId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        // Персональный лимит перебивает общечатовый: !set_limit ставят точечно и уже зная,
-        // что в чате есть !set_chat_limit, поэтому именно он должен решать судьбу конкретного человека
-        int? limit = dbPersonalLimit?.Limit;
-        if (limit is null)
+        ArgumentNullException.ThrowIfNull(reservation);
+        const string sql = $"""
+                            UPDATE "{nameof(BotDbContext.Usage)}"
+                            SET "{nameof(DbChatUsage.Used)}" = "{nameof(DbChatUsage.Used)}" - 1
+                            WHERE "{nameof(DbChatUsage.ChatId)}" = @{nameof(DbChatUsage.ChatId)}
+                              AND "{nameof(DbChatUsage.UserId)}" = @{nameof(DbChatUsage.UserId)}
+                              AND "{nameof(DbChatUsage.Date)}" = @{nameof(DbChatUsage.Date)}
+                              AND "{nameof(DbChatUsage.Used)}" > 0;
+                            """;
+        await using (var asyncScope = _serviceScopeFactory.CreateAsyncScope())
         {
-            var dbChatLimit = await dbContext.ChatLimits.AsNoTracking()
-                .Where(x => x.ChatId == chatId)
-                .FirstOrDefaultAsync(cancellationToken);
-            limit = dbChatLimit?.Limit;
+            var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
+            await dbContext.Database.ExecuteSqlRawAsync(
+                sql,
+                [
+                    new NpgsqlParameter($"{nameof(DbChatUsage.ChatId)}", reservation.ChatId),
+                    new NpgsqlParameter($"{nameof(DbChatUsage.UserId)}", reservation.UserId),
+                    new NpgsqlParameter($"{nameof(DbChatUsage.Date)}", reservation.Date)
+                ],
+                cancellationToken);
         }
-
-        if (limit is not { } effectiveLimit)
-        {
-            return true;
-        }
-
-        if (effectiveLimit == 0)
-        {
-            return false;
-        }
-
-        var dbDailyUsage = await dbContext.Usage.AsNoTracking()
-            .Where(x => x.UserId == userId && x.Date == date && x.ChatId == chatId)
-            .FirstOrDefaultAsync(cancellationToken);
-
-        return (dbDailyUsage?.Used ?? 0) < effectiveLimit;
     }
 
     public async Task SetDailyLimitsAsync(long chatId, long userId, int limit, CancellationToken cancellationToken)
@@ -125,5 +134,57 @@ public class DefaultLlmLimitsService : ILlmLimitsService
                 ],
                 cancellationToken);
         }
+    }
+
+    public async Task RemoveDailyLimitAsync(long chatId, long userId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        await using (var asyncScope = _serviceScopeFactory.CreateAsyncScope())
+        {
+            var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
+            await dbContext.Limits
+                .Where(x => x.ChatId == chatId && x.UserId == userId)
+                .ExecuteDeleteAsync(cancellationToken);
+        }
+    }
+
+    public async Task RemoveChatDailyLimitAsync(long chatId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        await using (var asyncScope = _serviceScopeFactory.CreateAsyncScope())
+        {
+            var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
+            await dbContext.ChatLimits
+                .Where(x => x.ChatId == chatId)
+                .ExecuteDeleteAsync(cancellationToken);
+        }
+    }
+
+    /// <summary>
+    ///     Действующий лимит участника: персональный перебивает общечатовый.
+    /// </summary>
+    /// <remarks>
+    ///     !set_limit ставят точечно и уже зная, что в чате есть !set_chat_limit, поэтому именно
+    ///     он должен решать судьбу конкретного человека.
+    /// </remarks>
+    private static async Task<int?> GetEffectiveLimitAsync(
+        BotDbContext dbContext,
+        long chatId,
+        long userId,
+        CancellationToken cancellationToken)
+    {
+        var personalLimit = await dbContext.Limits.AsNoTracking()
+            .Where(x => x.UserId == userId && x.ChatId == chatId)
+            .Select(static x => (int?) x.Limit)
+            .FirstOrDefaultAsync(cancellationToken);
+        if (personalLimit is not null)
+        {
+            return personalLimit;
+        }
+
+        return await dbContext.ChatLimits.AsNoTracking()
+            .Where(x => x.ChatId == chatId)
+            .Select(static x => (int?) x.Limit)
+            .FirstOrDefaultAsync(cancellationToken);
     }
 }

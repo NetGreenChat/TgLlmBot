@@ -28,7 +28,6 @@
     <PackageReference Include="OpenAI" Version="2.15.0" />
     <PackageReference Include="SkiaSharp" Version="4.159.0" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.159.0" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.159.0" />
     <PackageReference Include="SkiaSharp.Skottie" Version="4.159.0" />
     <PackageReference Include="Telegram.Bot" Version="22.10.5.1" />
   </ItemGroup>
