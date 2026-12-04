@@ -97,12 +97,7 @@ public sealed partial class LlmToolInvoker
             case TextContent text:
                 return text.Text;
             case IEnumerable<AIContent> contents:
-            {
-                var items = contents as IReadOnlyCollection<AIContent> ?? contents.ToArray();
-                return items.Count > 0 && items.All(static x => x is TextContent)
-                    ? string.Join(Environment.NewLine, items.Cast<TextContent>().Select(static x => x.Text))
-                    : result;
-            }
+                return JoinTexts(contents) ?? result;
             case JsonElement { ValueKind: JsonValueKind.String } element:
                 return element.GetString();
             case JsonElement { ValueKind: JsonValueKind.Object or JsonValueKind.Array } element:
@@ -110,6 +105,18 @@ public sealed partial class LlmToolInvoker
             default:
                 return result;
         }
+    }
+
+    /// <summary>
+    ///     Несколько текстовых блоков ответа MCP-сервера - одним текстом, или <see langword="null" />,
+    ///     если среди блоков есть не только текст.
+    /// </summary>
+    private static string? JoinTexts(IEnumerable<AIContent> contents)
+    {
+        var items = contents as IReadOnlyCollection<AIContent> ?? contents.ToArray();
+        return items.Count > 0 && items.All(static x => x is TextContent)
+            ? string.Join(Environment.NewLine, items.Cast<TextContent>().Select(static x => x.Text))
+            : null;
     }
 
     /// <summary>
