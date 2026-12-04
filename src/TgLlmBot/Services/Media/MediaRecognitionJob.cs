@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using TgLlmBot.DataAccess.Models;
 
 namespace TgLlmBot.Services.Media;
@@ -12,6 +13,8 @@ namespace TgLlmBot.Services.Media;
 /// </remarks>
 public sealed class MediaRecognitionJob
 {
+    private Action? _onHandled;
+
     public MediaRecognitionJob(DbChatMessage storedMessage)
     {
         ArgumentNullException.ThrowIfNull(storedMessage);
@@ -32,4 +35,23 @@ public sealed class MediaRecognitionJob
     ///     Сохранённая строка истории с коллекцией вложений - источник вложений для описания.
     /// </summary>
     public DbChatMessage StoredMessage { get; }
+
+    /// <summary>
+    ///     Задание разобрано - удачно или нет. Очередь, в которую оно было поставлено, снимает
+    ///     с сообщения отметку "в очереди", и по нему снова можно ставить задания. Повторный
+    ///     вызов ничего не делает.
+    /// </summary>
+    public void MarkHandled()
+    {
+        Interlocked.Exchange(ref _onHandled, null)?.Invoke();
+    }
+
+    /// <summary>
+    ///     Что сделать, когда задание разберут: очередь снимает здесь свою отметку - ту, что
+    ///     поставила сама, при постановке именно этого задания.
+    /// </summary>
+    internal void OnHandled(Action? callback)
+    {
+        Volatile.Write(ref _onHandled, callback);
+    }
 }

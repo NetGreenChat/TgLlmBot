@@ -50,6 +50,38 @@ public class MediaRecognitionBackgroundServiceTests
     }
 
     [Fact]
+    public async Task Sweep_DoesNotDuplicateJobsQueuedAtIntake()
+    {
+        var storage = new InMemoryMessageStorage();
+        var first = storage.AddMessage(1, 1, Photo("first"));
+        var second = storage.AddMessage(1, 2, Photo("second"));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var describer = new ScriptedMediaDescriber(
+            static (_, call) => call is 1 ? MediaDescriptionResult.Described("первое") : MediaDescriptionResult.TransientFailure(),
+            gate.Task);
+        using var harness = new Harness(storage, describer: describer);
+        // Как при приёме сообщений: задания ставит диспетчер, подчистка о них не знает
+        Assert.True(harness.Queues.TryEnqueue(1, new(await LoadMessageAsync(storage, first))));
+        Assert.True(harness.Queues.TryEnqueue(1, new(await LoadMessageAsync(storage, second))));
+        await harness.StartAsync();
+
+        // Первый проход подчистки проходит, пока первое задание в работе, а второе ждёт
+        await harness.WaitForSweepPauseAsync();
+        gate.SetResult();
+        await Eventually.TrueAsync(() => describer.Calls is 2);
+
+        // Копии второго задания нет: после временного сбоя следующая попытка - на следующем
+        // проходе, а не сразу вслед за первой
+        Assert.False(await Eventually.WithinAsync(() => describer.Calls > 2, TimeSpan.FromMilliseconds(500)));
+        Assert.Equal(1, storage.GetMedia(second.Id).Attempts);
+        Assert.Equal(DbMediaRecognitionStatus.Pending, storage.GetMedia(second.Id).Status);
+        await harness.SweepUntilAsync(() => storage.GetMedia(second.Id).Attempts is 2);
+        await harness.StopAsync();
+        Assert.Equal(1, storage.GetMedia(first.Id).Attempts);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, storage.GetMedia(first.Id).Status);
+    }
+
+    [Fact]
     public async Task ExhaustedAttempts_MarkFailedWithoutTouchingFile()
     {
         var storage = new InMemoryMessageStorage();
@@ -358,6 +390,12 @@ public class MediaRecognitionBackgroundServiceTests
         return new(downloader, renderer, Capabilities(image: true, video: true), NullLogger<DefaultMediaPreparer>.Instance);
     }
 
+    private static async Task<DbChatMessage> LoadMessageAsync(InMemoryMessageStorage storage, DbChatMessageMedia media)
+    {
+        return await storage.SelectMessageByIdAsync(media.ChatMessageId, TestContext.Current.CancellationToken)
+               ?? throw new InvalidOperationException("Message is not stored.");
+    }
+
     private static DbChatMessageMedia Photo(string fileUniqueId)
     {
         return new()
@@ -430,13 +468,13 @@ public class MediaRecognitionBackgroundServiceTests
         {
             Preparer = preparer ?? new ScriptedMediaPreparer();
             Describer = describer ?? new ScriptedMediaDescriber();
-            var queues = new DefaultMediaRecognitionQueues(
+            Queues = new(
                 new(new HashSet<long>(chatIds ?? [1]), queueCapacity),
                 NullLogger<DefaultMediaRecognitionQueues>.Instance);
             _service = new(
                 new(SweepInterval, "bot", MaxAttempts),
                 Time,
-                queues,
+                Queues,
                 mediaPreparer ?? Preparer,
                 Describer,
                 cache ?? new InMemoryDescriptionCache(),
@@ -446,6 +484,8 @@ public class MediaRecognitionBackgroundServiceTests
         }
 
         public ObservableFakeTime Time { get; } = new();
+
+        public DefaultMediaRecognitionQueues Queues { get; }
 
         public ScriptedMediaPreparer Preparer { get; }
 
