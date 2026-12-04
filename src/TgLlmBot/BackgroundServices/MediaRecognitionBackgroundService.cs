@@ -351,7 +351,13 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                 : MarkFailed(media);
         }
 
-        var prepared = await _preparer.PrepareAsync(media, MediaPreparationSource.FileOrThumbnail, cancellationToken);
+        // Пока попытки есть, временный сбой с самим файлом - повод попробовать его же в следующий
+        // раз, а не соглашаться на превью: описание по одному кадру стало бы окончательным.
+        // На последней попытке берём то, что есть
+        var source = attempt < _options.MaxAttempts
+            ? MediaPreparationSource.FileOrThumbnailOnPermanentFailure
+            : MediaPreparationSource.FileOrThumbnail;
+        var prepared = await _preparer.PrepareAsync(media, source, cancellationToken);
         if (prepared.IsFailed)
         {
             return SettleFailure(context, media, cached, prepared.IsTransientFailure, attempt);
