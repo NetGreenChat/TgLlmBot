@@ -49,6 +49,11 @@ internal static class HtmlTagNames
     private static readonly FrozenSet<string> Known = BlockLevelTags.Concat(VoidTags).Concat(InlineTags).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>
+    ///     Теги, внутри которых не HTML, а сырой текст: код скрипта, стили, содержимое поля ввода.
+    /// </summary>
+    private static readonly FrozenSet<string> RawText = new[] { "script", "style", "textarea" }.ToFrozenSet(StringComparer.Ordinal);
+
+    /// <summary>
     ///     Понимает ли конвертер тег с этим именем (имя в нижнем регистре, как в <see cref="HtmlTag.Name" />).
     /// </summary>
     public static bool IsKnown(string name)
@@ -65,10 +70,20 @@ internal static class HtmlTagNames
     }
 
     /// <summary>
-    ///     Бывает ли у тега закрывающая пара: у <c>&lt;br&gt;</c>, <c>&lt;img&gt;</c> и подобных её нет.
+    ///     Пустой ли тег: у <c>&lt;br&gt;</c>, <c>&lt;img&gt;</c> и подобных нет ни содержимого, ни закрывающей пары.
     /// </summary>
     public static bool IsVoid(string name)
     {
         return Void.Contains(name);
+    }
+
+    /// <summary>
+    ///     Сырой ли текст внутри тега (<c>&lt;script&gt;</c>, <c>&lt;style&gt;</c>, <c>&lt;textarea&gt;</c>). Сами эти теги
+    ///     конвертер не понимает, но блок, который с них начинается, - это код: он показывается целиком как написан,
+    ///     блоком кода, а не разбирается как Markdown.
+    /// </summary>
+    public static bool IsRawText(string name)
+    {
+        return RawText.Contains(name);
     }
 }

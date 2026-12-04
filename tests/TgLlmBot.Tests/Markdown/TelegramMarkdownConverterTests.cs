@@ -524,10 +524,34 @@ public class TelegramMarkdownConverterTests
     [InlineData("Откройте файл:\n\n<filename>\nи найдите строку\nс настройками", "Откройте файл:\n\n<filename>\nи найдите строку\nс настройками")]
     [InlineData("<T>\n\nтекст", "<T>\n\nтекст")]
     [InlineData("</Enter>\nстрока\nещё строка", "</Enter>\nстрока\nещё строка")]
-    [InlineData("<style>\nbody { margin: 0; }\n</style>", "<style>\nbody { margin: 0; }\n</style>")]
+    [InlineData("</script>\nстрока\nещё строка", "</script>\nстрока\nещё строка")]
     public void LineWithUnknownTag_DoesNotStartHtmlBlock(string markdown, string expected)
     {
         Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("<style>\n#header { color: red; }\n.x_y { margin: 0; }\n</style>", "<style>\n#header { color: red; }\n.x_y { margin: 0; }\n</style>")]
+    [InlineData("<script>\nif (a < b && c > d) { alert(\"*x*\"); }\n</script>", "<script>\nif (a < b && c > d) { alert(\"*x*\"); }\n</script>")]
+    [InlineData("Поле:\n<textarea rows=\"2\">\n**не жирный**\n</textarea>", "<textarea rows=\"2\">\n**не жирный**\n</textarea>")]
+    [InlineData("  <style>\n  #a { }\n  #b { }\n  </style>", "<style>\n  #a { }\n  #b { }\n  </style>")]
+    public void ScriptStyleOrTextareaBlock_IsShownAsWrittenInCodeBlock(string markdown, string block)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        // Внутри код, а не Markdown: ни заголовков из #, ни курсива из *x*, ни склеенных строк
+        AssertEntity(result, TelegramParsedEntityType.Pre, block);
+    }
+
+    [Fact]
+    public void ScriptOrStyleTagWithoutClosingTag_DoesNotSwallowTheRest()
+    {
+        // Без </style> блок тянулся бы до конца ответа: тег здесь - просто слово в тексте
+        var result = ConversionAssert.Convert("<style> задаёт стили страницы,\n<script> подключает скрипт.\n\n**Итог:** оба тега живут в <head>.");
+
+        Assert.Equal("<style> задаёт стили страницы,\n<script> подключает скрипт.\n\nИтог: оба тега живут в <head>.", result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Bold, "Итог:");
+        Assert.DoesNotContain(result.Entities, static entity => entity.Type is TelegramParsedEntityType.Pre or TelegramParsedEntityType.PreCode);
     }
 
     [Fact]

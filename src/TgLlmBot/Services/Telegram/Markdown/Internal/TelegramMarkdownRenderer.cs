@@ -388,7 +388,20 @@ internal sealed class TelegramMarkdownRenderer
     {
         if (html.Lines.Count > 0)
         {
-            RenderHtml(html.Lines.ToString());
+            var raw = html.Lines.ToString();
+            var code = raw.AsSpan().Trim();
+            if (html.Type == HtmlBlockType.ScriptPreOrStyle && HtmlTagParser.ReadTagName(code) is { } name && HtmlTagNames.IsRawText(name))
+            {
+                // <script>, <style>, <textarea> вне блока кода: внутри код, а не HTML и не Markdown - показываем как написано
+                // (без отступа перед первым тегом: до трёх пробелов перед блоком Markdown разрешает и не считает текстом)
+                var handle = _builder.Open(TelegramEntityType.Pre);
+                _builder.Append(code);
+                _builder.Close(handle);
+            }
+            else
+            {
+                RenderHtml(raw);
+            }
         }
 
         CloseHtmlTags();
