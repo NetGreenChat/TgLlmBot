@@ -75,6 +75,8 @@ public partial class Program
 
     private const int MediaRecognitionQueueCapacityPerChat = 200;
 
+    private const int MediaRecognitionMaxAttempts = 3;
+
     private static readonly TimeSpan MediaSweepInterval = TimeSpan.FromMinutes(5);
 
     private static readonly TimeSpan AnimatedStickerRenderTimeout = TimeSpan.FromSeconds(10);
@@ -334,7 +336,10 @@ public partial class Program
             hostLifetime.ApplicationStopping.Register(queues.Complete);
             return queues;
         });
-        builder.Services.AddSingleton(new MediaRecognitionBackgroundServiceOptions(MediaSweepInterval, config.Telegram.BotName));
+        builder.Services.AddSingleton(new MediaRecognitionBackgroundServiceOptions(
+            MediaSweepInterval,
+            config.Telegram.BotName,
+            MediaRecognitionMaxAttempts));
         builder.Services.AddHostedService<MediaRecognitionBackgroundService>();
         // LLM Chat
         builder.Services.AddModelInfoTool();

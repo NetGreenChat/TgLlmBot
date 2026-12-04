@@ -1,4 +1,5 @@
 using System;
+using System.ClientModel;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
@@ -7,9 +8,9 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using TgLlmBot.DataAccess.Models;
-using TgLlmBot.Models;
 using TgLlmBot.Services.Llm.Multimodal;
 using TgLlmBot.Services.Media;
+using TgLlmBot.Utils;
 
 namespace TgLlmBot.Services.Llm.Descriptions;
 
@@ -18,14 +19,20 @@ namespace TgLlmBot.Services.Llm.Descriptions;
 ///     для истории чата.
 /// </summary>
 /// <remarks>
-///     Модель одна на всё, и вложение она видит сама: оно уезжает в запрос медиа-частью через
-///     <see cref="MultimodalChatClient" />. Клиент для описаний - отдельный экземпляр той же
-///     модели, но без инструментов: задача чисто описательная, и лазить в интернет за ней некуда.
+///     <para>
+///         Модель одна на всё, и вложение она видит сама: оно уезжает в запрос медиа-частью через
+///         <see cref="MultimodalChatClient" />. Клиент для описаний - отдельный экземпляр той же
+///         модели, но без инструментов: задача чисто описательная, и лазить в интернет за ней некуда.
+///     </para>
+///     <para>
+///         Лимита на число токенов ответа нет: потолок длины описания задан промптом, а с лимитом
+///         модель, увлёкшись, получала бы оборванный на полуслове огрызок. Если ответ всё же
+///         упёрся в предел контекста, описание возвращается как оборванное
+///         (<see cref="MediaDescriptionStatus.Truncated" />) - окончательным его не считают.
+///     </para>
 /// </remarks>
 public partial class DefaultMediaDescriber : IMediaDescriber
 {
-    private const int MaxOutputTokens = 4096;
-
     private const string ImageSystemPrompt = """
                                              Ты описываешь изображение из группового чата, чтобы сохранить его в памяти бота.
                                              Опиши на русском языке: что изображено, объекты и их взаимное расположение, людей (внешность, одежда, действия, эмоции), фон, цвета, стиль изображения.
@@ -122,7 +129,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    public async Task<Result<string>> DescribeAsync(MediaDescriptionRequest request, CancellationToken cancellationToken)
+    public async Task<MediaDescriptionResult> DescribeAsync(MediaDescriptionRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(request);
@@ -142,29 +149,56 @@ public partial class DefaultMediaDescriber : IMediaDescriber
             new(ChatRole.System, systemPrompt),
             userMessage
         };
-        var chatOptions = new ChatOptions
-        {
-            // Инструменты не отдаём: задача чисто описательная, лазить в интернет за ней некуда
-            MaxOutputTokens = MaxOutputTokens
-        };
+        // Инструменты не отдаём: задача чисто описательная, лазить в интернет за ней некуда.
+        // Лимит токенов не ставим: потолок длины описания задан промптом
+        var chatOptions = new ChatOptions();
         try
         {
             var response = await _chatClient.GetResponseAsync(context, chatOptions, cancellationToken);
-            var description = response.Text.Trim();
+            // Одиночную половину суррогатной пары (модель вполне может прислать её escape-ом в JSON)
+            // не примет ни Npgsql, ни часть клиентов Telegram
+            var description = SurrogatePairSanitizer.SanitizeInvalidUtf16(response.Text).Trim();
             if (string.IsNullOrEmpty(description))
             {
                 Log.EmptyMediaDescription(_logger, request.Media.PayloadBytes, request.Media.Kind);
-                return Result<string>.Fail();
+                return MediaDescriptionResult.TransientFailure();
+            }
+
+            if (response.FinishReason == ChatFinishReason.Length)
+            {
+                Log.MediaDescriptionTruncated(_logger, request.Media.PayloadBytes, request.Media.Kind, description.Length);
+                return MediaDescriptionResult.Truncated(description);
             }
 
             Log.MediaDescribed(_logger, request.Media.PayloadBytes, request.Media.Kind, description.Length);
-            return Result<string>.Success(description);
+            return MediaDescriptionResult.Described(description);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
+            if (IsRejectedByServer(ex))
+            {
+                Log.MediaRejectedByServer(_logger, request.Media.PayloadBytes, request.Media.Kind, ex);
+                return MediaDescriptionResult.PermanentFailure();
+            }
+
             Log.MediaDescriptionFailed(_logger, request.Media.PayloadBytes, request.Media.Kind, ex);
-            return Result<string>.Fail();
+            return MediaDescriptionResult.TransientFailure();
         }
+    }
+
+    /// <summary>
+    ///     Сервер модели разобрал запрос и отказался от него (4xx): вложение не декодируется
+    ///     ("video decode error"), не влезает в лимит тела и т.п. Повтор того же запроса даст
+    ///     тот же отказ. 408 и 429 - про состояние сервера, а не про запрос, как и 5xx, сетевые
+    ///     сбои и таймауты: их стоит повторить позже.
+    /// </summary>
+    private static bool IsRejectedByServer(Exception exception)
+    {
+        return exception is ClientResultException { Status: >= 400 and < 500 and not 408 and not 429 };
     }
 
     /// <summary>
@@ -281,7 +315,13 @@ public partial class DefaultMediaDescriber : IMediaDescriber
         [LoggerMessage(Level = LogLevel.Warning, Message = "Model returned an empty description for {PayloadKind} of {PayloadBytes} bytes")]
         public static partial void EmptyMediaDescription(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind);
 
-        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to describe {PayloadKind} of {PayloadBytes} bytes")]
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Description of {PayloadKind} of {PayloadBytes} bytes was cut off by the token limit at {DescriptionLength} characters")]
+        public static partial void MediaDescriptionTruncated(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind, int descriptionLength);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Model server rejected {PayloadKind} of {PayloadBytes} bytes")]
+        public static partial void MediaRejectedByServer(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to describe {PayloadKind} of {PayloadBytes} bytes, worth retrying later")]
         public static partial void MediaDescriptionFailed(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind, Exception exception);
     }
 }
