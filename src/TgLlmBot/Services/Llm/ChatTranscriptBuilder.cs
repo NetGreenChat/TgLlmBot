@@ -30,6 +30,17 @@ namespace TgLlmBot.Services.Llm;
 ///         Эфемерные сообщения (их видел только один участник) репликой бота не становятся: в
 ///         истории они остаются служебной строкой в user-блоке, с пометкой, кому были показаны.
 ///     </para>
+///     <para>
+///         Бот видит и то, что сам отправил в чат: вложения его сообщений (например, картинка-ответ
+///         на команду) описаны пометкой в конце user-блока перед его репликой, а у эфемерного
+///         сообщения - в той же служебной строке. В саму реплику они не попадают: что модель видит
+///         в своих репликах, то она и пишет дальше.
+///     </para>
+///     <para>
+///         Вложения сообщения, на которое отвечают, уезжают в запрос нативно - медиа-частями, - а
+///         само сообщение при этом часто ещё лежит в окне истории. В истории у таких вложений
+///         стоит ссылка на медиа-часть, а не состояние описания (см. <see cref="EmbeddedMediaReference" />).
+///     </para>
 /// </remarks>
 public static class ChatTranscriptBuilder
 {
@@ -58,8 +69,9 @@ public static class ChatTranscriptBuilder
         var thread = TranscriptEntry.Group(threadMessages);
         var quoted = TranscriptEntry.Group(request.QuotedMessages);
         var lookup = new EntryLookup(thread.Concat(entries).Concat(quoted));
+        var embedded = new EmbeddedMediaLookup(request.EmbeddedMedia);
 
-        var turns = new TurnSequence(request.Authors, lookup);
+        var turns = new TurnSequence(request.Authors, lookup, embedded);
         if (thread.Count > 0)
         {
             turns.AddNote(ChatTranscriptFormat.ThreadStartNote);
@@ -108,8 +120,8 @@ public static class ChatTranscriptBuilder
         var lookup = new EntryLookup(entries);
         var botParticipant = ChatTranscriptFormat.FormatBotParticipant(botName);
         var blocks = entries.Select(entry => entry.IsEphemeral
-            ? RenderEphemeralEntry(entry, authors, botParticipant)
-            : RenderUserEntry(entry, lookup, authors, botParticipant));
+            ? RenderEphemeralEntry(entry, authors, botParticipant, EmbeddedMediaLookup.Empty)
+            : RenderUserEntry(entry, lookup, authors, botParticipant, EmbeddedMediaLookup.Empty));
         return string.Join(BlockSeparator, blocks);
     }
 
@@ -124,22 +136,28 @@ public static class ChatTranscriptBuilder
     ///     в такой текст не попадают (они уходят assistant-репликами), а реплай на них
     ///     пишется как "в ответ на твоё сообщение".
     /// </param>
-    private static string RenderUserEntry(TranscriptEntry entry, EntryLookup lookup, ChatAuthorDirectory authors, string? botParticipant)
+    /// <param name="embedded">Вложения истории, приложенные к запросу нативно.</param>
+    private static string RenderUserEntry(
+        TranscriptEntry entry,
+        EntryLookup lookup,
+        ChatAuthorDirectory authors,
+        string? botParticipant,
+        EmbeddedMediaLookup embedded)
     {
         var author = entry.IsBot && botParticipant is not null ? botParticipant : authors.Describe(entry.Head);
-        var allMedia = entry.Media;
+        var attachments = entry.Attachments;
         var builder = new StringBuilder();
-        builder.Append(ChatTranscriptFormat.FormatHeader(entry.MessageIds, entry.Date, author, allMedia.Length));
+        builder.Append(ChatTranscriptFormat.FormatHeader(entry.MessageIds, entry.Date, author, attachments.Length));
         var replyLine = RenderReplyLine(entry.Head, lookup, authors, botParticipant);
         if (replyLine is not null)
         {
             builder.AppendLine().Append(replyLine);
         }
 
-        for (var i = 0; i < allMedia.Length; i++)
+        for (var i = 0; i < attachments.Length; i++)
         {
-            var media = allMedia[i];
-            builder.AppendLine().Append(ChatTranscriptFormat.FormatMediaLine(media, i + 1, allMedia.Length, ChatTranscriptFormat.DescribeMedia(media)));
+            var attachment = attachments[i];
+            builder.AppendLine().Append(ChatTranscriptFormat.FormatHistoryMediaLine(attachment.Media, i + 1, attachments.Length, embedded.Find(attachment)));
         }
 
         var text = entry.Text;
@@ -147,7 +165,7 @@ public static class ChatTranscriptBuilder
         {
             builder.AppendLine().Append(text);
         }
-        else if (allMedia.Length is 0)
+        else if (attachments.Length is 0)
         {
             builder.AppendLine().Append("[пустое сообщение]");
         }
@@ -157,7 +175,7 @@ public static class ChatTranscriptBuilder
 
     /// <summary>
     ///     Эфемерное сообщение - служебной строкой: без заголовка с id (у таких сообщений он
-    ///     всегда 0) и с пометкой, кому оно было показано.
+    ///     всегда 0), с пометкой, кому оно было показано, и с его вложениями.
     /// </summary>
     /// <param name="entry">Эфемерное сообщение.</param>
     /// <param name="authors">Подписи участников чата.</param>
@@ -165,12 +183,30 @@ public static class ChatTranscriptBuilder
     ///     Подпись бота для текста без ролей. Если <see langword="null" />, служебное сообщение
     ///     бота подписывается просто как сообщение бота - в запросе на ответ бот это "ты".
     /// </param>
-    private static string RenderEphemeralEntry(TranscriptEntry entry, ChatAuthorDirectory authors, string? botParticipant)
+    /// <param name="embedded">Вложения истории, приложенные к запросу нативно.</param>
+    private static string RenderEphemeralEntry(TranscriptEntry entry, ChatAuthorDirectory authors, string? botParticipant, EmbeddedMediaLookup embedded)
     {
         var head = entry.Head;
         var sender = entry.IsBot ? botParticipant : authors.Describe(head);
         var receiver = authors.Resolve(head.EphemeralReceiverUserId);
-        return ChatTranscriptFormat.FormatEphemeralNote(head.Date, sender, receiver, entry.Text);
+        return ChatTranscriptFormat.FormatEphemeralNote(head.Date, sender, receiver, entry.Text, DescribeAttachments(entry, embedded));
+    }
+
+    /// <summary>
+    ///     Вложения сообщения одной фразой каждое - для служебных строк и пометок, где они
+    ///     упоминаются внутри другой строки.
+    /// </summary>
+    private static string[] DescribeAttachments(TranscriptEntry entry, EmbeddedMediaLookup embedded)
+    {
+        var attachments = entry.Attachments;
+        var result = new string[attachments.Length];
+        for (var i = 0; i < attachments.Length; i++)
+        {
+            var attachment = attachments[i];
+            result[i] = ChatTranscriptFormat.DescribeHistoryMedia(attachment.Media, i + 1, attachments.Length, embedded.Find(attachment));
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -237,21 +273,23 @@ public static class ChatTranscriptBuilder
     {
         private readonly ChatAuthorDirectory _authors;
         private readonly List<TranscriptEntry> _botBlock = new();
+        private readonly EmbeddedMediaLookup _embedded;
         private readonly EntryLookup _lookup;
         private readonly List<ChatMessage> _turns = new();
         private readonly List<string> _userBlock = new();
 
-        public TurnSequence(ChatAuthorDirectory authors, EntryLookup lookup)
+        public TurnSequence(ChatAuthorDirectory authors, EntryLookup lookup, EmbeddedMediaLookup embedded)
         {
             _authors = authors;
             _lookup = lookup;
+            _embedded = embedded;
         }
 
         public void Add(TranscriptEntry entry)
         {
             if (entry.IsEphemeral)
             {
-                AddNote(RenderEphemeralEntry(entry, _authors, null));
+                AddNote(RenderEphemeralEntry(entry, _authors, null, _embedded));
                 return;
             }
 
@@ -262,7 +300,7 @@ public static class ChatTranscriptBuilder
             }
 
             FlushBotBlock();
-            _userBlock.Add(RenderUserEntry(entry, _lookup, _authors, null));
+            _userBlock.Add(RenderUserEntry(entry, _lookup, _authors, null, _embedded));
         }
 
         /// <summary>
@@ -300,7 +338,8 @@ public static class ChatTranscriptBuilder
         ///     Закрывает пары реплик: накопленный блок сообщений участников и следующие за ним
         ///     ответы бота. Ответы под разными разовыми просьбами получают по своей реплике, и
         ///     перед каждой - пометка, под какой просьбой она писалась: пометка встаёт в конец
-        ///     user-блока, прямо перед репликой, к которой относится.
+        ///     user-блока, прямо перед репликой, к которой относится. Так же, пометкой перед
+        ///     репликой, описаны вложения, которые бот отправил вместе с ней.
         /// </summary>
         private void FlushBotBlock()
         {
@@ -329,6 +368,12 @@ public static class ChatTranscriptBuilder
                     // Ответ без просьбы сразу за ответом под просьбой: без пометки user-реплика между
                     // ними была бы пустой, а граница стиля - неочевидной
                     _userBlock.Add(ChatTranscriptFormat.NoCustomPromptNote);
+                }
+
+                var attachments = group.SelectMany(entry => DescribeAttachments(entry, _embedded)).ToArray();
+                if (attachments.Length > 0)
+                {
+                    _userBlock.Add(ChatTranscriptFormat.FormatBotAttachmentsNote(attachments));
                 }
 
                 _turns.Add(new ChatMessage(ChatRole.User, string.Join(BlockSeparator, _userBlock)));
@@ -391,6 +436,15 @@ public static class ChatTranscriptBuilder
         public int[] MessageIds => _parts.Select(static x => x.MessageId).ToArray();
 
         public DbChatMessageMedia[] Media => _parts.SelectMany(static x => x.Media.OrderBy(static m => m.Order)).ToArray();
+
+        /// <summary>
+        ///     Вложения всех частей в порядке отправки - вместе с id сообщения, в котором каждое пришло.
+        /// </summary>
+        public EntryAttachment[] Attachments => _parts
+            .SelectMany(static part => part.Media
+                .OrderBy(static m => m.Order)
+                .Select(media => new EntryAttachment(part.MessageId, media)))
+            .ToArray();
 
         /// <summary>
         ///     Текст сообщения. У альбома подпись лежит на одной из частей - берётся первая непустая.
@@ -459,6 +513,40 @@ public static class ChatTranscriptBuilder
     }
 
     /// <summary>
+    ///     Вложение логического сообщения и id того сообщения чата, в котором оно физически пришло.
+    /// </summary>
+    private readonly record struct EntryAttachment(int MessageId, DbChatMessageMedia Media);
+
+    /// <summary>
+    ///     Поиск вложений истории, приложенных к запросу нативно, - по сообщению и номеру вложения в нём.
+    /// </summary>
+    private sealed class EmbeddedMediaLookup
+    {
+        public static readonly EmbeddedMediaLookup Empty = new([]);
+
+        private readonly Dictionary<(int MessageId, int MediaOrder), EmbeddedMediaReference> _references = new();
+
+        public EmbeddedMediaLookup(IEnumerable<EmbeddedMediaReference> references)
+        {
+            foreach (var reference in references)
+            {
+                // У эфемерных сообщений id всегда 0 - сослаться на их вложения нечем
+                if (reference.MessageId != 0)
+                {
+                    _references.TryAdd((reference.MessageId, reference.MediaOrder), reference);
+                }
+            }
+        }
+
+        public EmbeddedMediaReference? Find(EntryAttachment attachment)
+        {
+            return attachment.MessageId == 0
+                ? null
+                : _references.GetValueOrDefault((attachment.MessageId, attachment.Media.Order));
+        }
+    }
+
+    /// <summary>
     ///     Поиск логического сообщения по id любой из его частей - для строк реплаев.
     /// </summary>
     private sealed class EntryLookup
@@ -502,6 +590,7 @@ public sealed class ChatConversationRequest
         ChatAuthorDirectory authors,
         string currentMessageBlock,
         IReadOnlyList<AIContent> currentMessageMedia,
+        IReadOnlyCollection<EmbeddedMediaReference> embeddedMedia,
         DateTimeOffset? currentTime)
     {
         ArgumentNullException.ThrowIfNull(contextMessages);
@@ -511,6 +600,7 @@ public sealed class ChatConversationRequest
         ArgumentNullException.ThrowIfNull(authors);
         ArgumentException.ThrowIfNullOrWhiteSpace(currentMessageBlock);
         ArgumentNullException.ThrowIfNull(currentMessageMedia);
+        ArgumentNullException.ThrowIfNull(embeddedMedia);
         ContextMessages = contextMessages;
         ThreadMessages = threadMessages;
         QuotedMessages = quotedMessages;
@@ -518,6 +608,7 @@ public sealed class ChatConversationRequest
         Authors = authors;
         CurrentMessageBlock = currentMessageBlock;
         CurrentMessageMedia = currentMessageMedia;
+        EmbeddedMedia = embeddedMedia;
         CurrentTime = currentTime;
     }
 
@@ -560,6 +651,12 @@ public sealed class ChatConversationRequest
     ///     перед текстом.
     /// </summary>
     public IReadOnlyList<AIContent> CurrentMessageMedia { get; }
+
+    /// <summary>
+    ///     Какие из вложений истории приложены к запросу нативно и какими медиа-частями: в строке
+    ///     такого вложения в истории стоит ссылка на медиа-часть, а не его описание.
+    /// </summary>
+    public IReadOnlyCollection<EmbeddedMediaReference> EmbeddedMedia { get; }
 
     /// <summary>
     ///     Текущие дата и время: служебной строкой в самом конце запроса. Не в системном промпте -

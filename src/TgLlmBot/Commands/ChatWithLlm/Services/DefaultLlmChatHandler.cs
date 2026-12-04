@@ -453,6 +453,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var currentMessageMedia = embedded
             .Select(static x => (AIContent) new AttachedMediaContent(x.Media))
             .ToArray();
+        // Сообщение, на которое отвечают, часто ещё в окне истории: там его вложения тоже
+        // ссылаются на свои медиа-части, а не на состояние описания
+        var embeddedReferences = embedded
+            .Select(static (x, i) => new EmbeddedMediaReference(x.Attachment.MessageId, x.Attachment.Media.Order, i + 1, IsStaticPreview(x)))
+            .ToArray();
         var conversation = ChatTranscriptBuilder.BuildConversation(new(
             request.ContextMessages,
             request.ThreadMessages,
@@ -461,6 +466,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             request.Authors,
             currentMessageBlock,
             currentMessageMedia,
+            embeddedReferences,
             _timeProvider.GetUtcNow()));
         var messages = new List<ChatMessage>(conversation.Length + 1)
         {
@@ -902,9 +908,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         {
             if (ReferenceEquals(embedded[i].Attachment, attachment))
             {
-                // Вместо движущегося вложения модель видит только его статическое превью - пусть знает
-                var isStaticPreview = embedded[i].Media.IsThumbnailFallback && media.IsAnimated;
-                return ChatTranscriptFormat.FormatEmbeddedMediaLine(media, attachment.Order, count, i + 1, isStaticPreview);
+                return ChatTranscriptFormat.FormatEmbeddedMediaLine(media, attachment.Order, count, i + 1, IsStaticPreview(embedded[i]));
             }
         }
 
@@ -912,6 +916,14 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             ? ChatTranscriptFormat.DescribeRejectedMedia(media)
             : ChatTranscriptFormat.DescribeAttachment(media, _capabilities.Supports(media.Kind, media.IsAnimated));
         return ChatTranscriptFormat.FormatMediaLine(media, attachment.Order, count, description);
+    }
+
+    /// <summary>
+    ///     Вместо движущегося вложения модель видит только его статическое превью - пусть знает.
+    /// </summary>
+    private static bool IsStaticPreview(EmbeddedMedia embedded)
+    {
+        return embedded.Media.IsThumbnailFallback && embedded.Attachment.Media.IsAnimated;
     }
 
     /// <summary>

@@ -77,6 +77,26 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task ReplyToPictureStillInHistory_HistoryPointsToItsMediaPart()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("На картинке кот"));
+        var replied = setup.AddMessage(9, Maria, null, -2, media: Media(DbMediaKind.Photo, "p1"));
+        replied.Caption = "Смотри, кот";
+        var current = setup.AddMessage(10, Ivan, "Альфа, что на картинке?", 0, replyTo: 9);
+        setup.Preparer.Prepared["p1"] = PreparedMedia.Image([1, 2, 3], "image/png");
+
+        await setup.RunAsync(current, Ivan, replyTo: replied);
+
+        // Картинка ещё не описана, но уже приложена к запросу: и в истории, и в строке реплая на
+        // неё ссылается медиа-часть, а не статус «описание ещё готовится»
+        var text = LastUserText(Assert.Single(setup.Llm.Requests));
+        Assert.Contains("image_url", setup.Llm.Requests[0], StringComparison.Ordinal);
+        Assert.Contains("#9 | 2026-12-04 10:13 | Мария (@masha)" + Environment.NewLine + "[картинка - это медиа-часть 1 этого запроса, смотри её сам]", text, StringComparison.Ordinal);
+        Assert.Equal(2, AllIndexes(text, "[картинка - это медиа-часть 1 этого запроса, смотри её сам]").Count);
+        Assert.DoesNotContain("Описание ещё готовится", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RejectedOnlyAttachment_IsDescribedWithText()
     {
         using var setup = new Setup((index, _) => index == 0
