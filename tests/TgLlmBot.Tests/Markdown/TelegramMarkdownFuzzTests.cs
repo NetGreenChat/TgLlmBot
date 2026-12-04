@@ -141,12 +141,21 @@ public class TelegramMarkdownFuzzTests
                 var task = !ordered && random.Next(3) == 0;
                 var builder = new StringBuilder();
                 var items = random.Next(1, 4);
+                // Номера подряд, все одинаковые, обратный отсчёт или как попало
+                var numbering = random.Next(4);
                 for (var i = 0; i < items; i++)
                 {
                     string marker;
                     if (ordered)
                     {
-                        marker = (i + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + ". ";
+                        var number = numbering switch
+                        {
+                            0 => i + 1,
+                            1 => 1,
+                            2 => items - i,
+                            _ => random.Next(0, 3000)
+                        };
+                        marker = number.ToString(System.Globalization.CultureInfo.InvariantCulture) + ". ";
                     }
                     else if (task)
                     {

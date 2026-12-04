@@ -401,9 +401,32 @@ public class TelegramMarkdownConverterTests
     [InlineData("- a\n  - b\n    - c\n- d", "• a\n  • b\n    • c\n• d")]
     [InlineData("- top\n  - nested first para\n\n    nested second para\n- end", "• top\n  • nested first para\n    nested second para\n• end")]
     [InlineData("- top\n  - nested\n\n    ### Heading\n- end", "• top\n  • nested\n    Heading\n• end")]
-    [InlineData("1. one\n1. two\n1. three", "1. one\n2. two\n3. three")]
-    [InlineData("5. five\n6. six", "5. five\n6. six")]
     public void ListBlocks_AreSeparatedAndIndented(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    // ---- Номера пунктов: как в исходнике ----
+
+    [Theory]
+    [InlineData("1969. Вудсток\n1991. Linux\n2007. iPhone", "1969. Вудсток\n1991. Linux\n2007. iPhone")]
+    [InlineData("5. пять\n4. четыре\n3. три\n2. два\n1. один", "5. пять\n4. четыре\n3. три\n2. два\n1. один")]
+    [InlineData("1. one\n2. two\n2. two again\n10. ten", "1. one\n2. two\n2. two again\n10. ten")]
+    [InlineData("5. five\n6. six", "5. five\n6. six")]
+    [InlineData("0. zero\n1. one", "0. zero\n1. one")]
+    [InlineData("007. bond\n8. next", "7. bond\n8. next")]
+    [InlineData("1. top\n\n   10. ten\n   20. twenty\n2. next", "1. top\n  10. ten\n  20. twenty\n2. next")]
+    [InlineData("> 3. a\n> 2. b\n> 1. c", "3. a\n2. b\n1. c")]
+    public void OrderedList_KeepsNumbersFromSource(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("1. one\n1. two\n1. three", "1. one\n2. two\n3. three")]
+    [InlineData("3. a\n3. b\n3. c", "3. a\n4. b\n5. c")]
+    [InlineData("1. top\n   1. a\n   1. b\n1. next", "1. top\n  1. a\n  2. b\n2. next")]
+    public void OrderedList_WithOneNumberForAllItems_IsNumberedConsecutively(string markdown, string expected)
     {
         Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
     }

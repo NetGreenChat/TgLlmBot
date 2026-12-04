@@ -22,7 +22,7 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal;
 ///     Как отображается то, чего в Telegram нет:
 ///     <list type="bullet">
 ///         <item>заголовок - жирным абзацем;</item>
-///         <item>список - строками с маркером (<c>•</c>, номер, <c>- [x]</c> для чек-листа), вложенный - с отступом;</item>
+///         <item>список - строками с маркером (<c>•</c>, номер из исходника, <c>- [x]</c> для чек-листа), вложенный - с отступом;</item>
 ///         <item>таблица - блоком кода, ячейки через <c>|</c>;</item>
 ///         <item>горизонтальная линия - <c>---</c>;</item>
 ///         <item>картинка - ссылкой с альтернативным текстом;</item>
@@ -164,10 +164,17 @@ internal sealed class TelegramMarkdownRenderer
         }
     }
 
+    /// <summary>
+    ///     Список. Номер пункта нумерованного списка - тот, что написан в исходнике (<c>1969.</c>, <c>1991.</c>,
+    ///     <c>2007.</c> или обратный отсчёт <c>5.</c>, <c>4.</c>, <c>3.</c> остаются как есть). Подряд перенумеровывается
+    ///     только «ленивый» список, где у всех пунктов один и тот же номер (<c>1.</c>, <c>1.</c>, <c>1.</c> - 1, 2, 3):
+    ///     так его показал бы любой рендерер Markdown.
+    /// </summary>
     private void RenderList(ListBlock list, int priority)
     {
         var itemPriority = NextPriority(priority);
-        var number = GetStartNumber(list);
+        var renumber = list.IsOrdered && HasLazyNumbering(list);
+        int? number = null;
         foreach (var block in list)
         {
             if (block is not ListItemBlock item)
@@ -175,11 +182,41 @@ internal sealed class TelegramMarkdownRenderer
                 continue;
             }
 
+            if (list.IsOrdered)
+            {
+                number = renumber && number is { } previous ? previous + 1 : item.Order;
+            }
+
             _builder.RequestNewLines(1);
             _builder.RequestBreak(itemPriority);
-            RenderListItem(item, list.IsOrdered ? number : null, itemPriority);
-            number++;
+            RenderListItem(item, number, itemPriority);
         }
+    }
+
+    /// <summary>
+    ///     Все пункты (а их больше одного) пронумерованы одним и тем же числом.
+    /// </summary>
+    private static bool HasLazyNumbering(ListBlock list)
+    {
+        int? first = null;
+        var count = 0;
+        foreach (var block in list)
+        {
+            if (block is not ListItemBlock item)
+            {
+                continue;
+            }
+
+            first ??= item.Order;
+            if (item.Order != first)
+            {
+                return false;
+            }
+
+            count++;
+        }
+
+        return count > 1;
     }
 
     /// <summary>
@@ -748,11 +785,6 @@ internal sealed class TelegramMarkdownRenderer
         }
 
         return true;
-    }
-
-    private static int GetStartNumber(ListBlock list)
-    {
-        return int.TryParse(list.OrderedStart, NumberStyles.None, CultureInfo.InvariantCulture, out var start) ? start : 1;
     }
 
     /// <summary>
