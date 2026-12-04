@@ -53,5 +53,54 @@ public enum LottieValidationError
     ///     <see cref="LottieAnimationValidator.MaxExpandedShapes" />: Skottie строит копию
     ///     прекомпозиции на каждую ссылку, и цепочка ссылок разрастается так же, как повторители.
     /// </summary>
-    TooManyInstances = 8
+    TooManyInstances = 8,
+
+    /// <summary>
+    ///     Эффект слоя (<c>ef</c>), кроме выражения-контрола «ADBE Layer Control» - единственного,
+    ///     что встречается в настоящих анимациях. Требования Telegram к TGS эффекты слоёв
+    ///     запрещают, а Skottie рисует их по-настоящему: десятки размытий на одном слое - это
+    ///     гигабайты памяти, а эффект «SkSL Shader» выполняет код из самой анимации на каждом пикселе.
+    /// </summary>
+    LayerEffect = 9,
+
+    /// <summary>
+    ///     Стиль слоя (<c>sy</c>) - тень или свечение: то же размытие, что и у эффектов.
+    /// </summary>
+    LayerStyle = 10,
+
+    /// <summary>
+    ///     Смещение контура (<c>"ty":"op"</c>): Skottie считает его булевыми операциями над путями,
+    ///     и на пути в несколько тысяч вершин это минуты процессора.
+    /// </summary>
+    OffsetPath = 11,
+
+    /// <summary>
+    ///     Склейка путей (<c>"ty":"mm"</c>) в режимах 2–5 обрабатывает вершин больше
+    ///     <see cref="LottieAnimationValidator.MaxMergedPathVertices" /> за раз или больше
+    ///     <see cref="LottieAnimationValidator.MaxExpandedMergedPathVertices" /> по всей анимации.
+    ///     Требования Telegram к TGS склейку путей запрещают.
+    /// </summary>
+    MergePathsTooComplex = 12,
+
+    /// <summary>
+    ///     Вершин геометрии больше <see cref="LottieAnimationValidator.MaxExpandedPathVertices" />.
+    /// </summary>
+    TooManyVertices = 13,
+
+    /// <summary>
+    ///     Заливки и обводки рисуют вершин больше
+    ///     <see cref="LottieAnimationValidator.MaxExpandedPaintedVertices" />: каждая из них заново
+    ///     рисует всю геометрию своей группы, и тысяча заливок одного пути - это тысяча путей.
+    /// </summary>
+    TooManyPaintedVertices = 14,
+
+    /// <summary>
+    ///     Обводок пунктиром больше <see cref="LottieAnimationValidator.MaxExpandedDashedStrokes" />.
+    /// </summary>
+    TooManyDashedStrokes = 15,
+
+    /// <summary>
+    ///     Растушёвка маски (<c>f</c>) - размытие на каждую маску.
+    /// </summary>
+    MaskFeather = 16
 }
