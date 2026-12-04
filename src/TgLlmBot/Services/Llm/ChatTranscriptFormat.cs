@@ -17,8 +17,9 @@ namespace TgLlmBot.Services.Llm;
 /// <remarks>
 ///     Формат рассчитан на модель с небольшим числом параметров. Никаких числовых
 ///     идентификаторов, которые надо сопоставлять между сообщениями: автор написан словами
-///     в заголовке каждого сообщения, а реплай сразу цитирует начало того, на что отвечают.
-///     Id сообщения в заголовке остаётся только как якорь для строки реплая.
+///     в заголовке каждого сообщения, а реплай сразу цитирует начало того, на что отвечают,
+///     или фрагмент, который автор выделил для ответа. Id сообщения в заголовке остаётся
+///     только как якорь для строки реплая.
 /// </remarks>
 public static partial class ChatTranscriptFormat
 {
@@ -35,6 +36,12 @@ public static partial class ChatTranscriptFormat
     public const string HistoryStartNote = "[Более ранние сообщения чата в историю не попали]";
 
     private const int ExcerptMaxLength = 160;
+
+    /// <summary>
+    ///     Потолок цитаты в строке реплая текущего сообщения. Больше 1024 символов Telegram
+    ///     выделить для цитаты не даёт, так что на деле она всегда влезает целиком.
+    /// </summary>
+    private const int QuoteMaxLength = 1024;
 
     private const string TimestampFormat = "yyyy-MM-dd HH:mm";
 
@@ -104,9 +111,16 @@ public static partial class ChatTranscriptFormat
     /// <summary>
     ///     Строка реплая на сообщение участника: кто и что писал, видно сразу, без поиска по id.
     /// </summary>
-    public static string FormatReplyLine(int messageId, string author, string excerpt)
+    /// <param name="messageId">Id сообщения, на которое отвечают.</param>
+    /// <param name="author">Подпись автора того сообщения.</param>
+    /// <param name="excerpt">Начало того сообщения или, если <paramref name="isQuote" />, процитированный фрагмент.</param>
+    /// <param name="isQuote">
+    ///     Автор ответил не на всё сообщение, а на выделенный в нём фрагмент: тогда в кавычках
+    ///     стоит этот фрагмент, а не начало сообщения, и строка прямо называет его цитатой.
+    /// </param>
+    public static string FormatReplyLine(int messageId, string author, string excerpt, bool isQuote)
     {
-        return $"↳ в ответ на сообщение #{messageId.ToString(CultureInfo.InvariantCulture)} от участника {author}: «{excerpt}»";
+        return $"↳ в ответ на сообщение #{messageId.ToString(CultureInfo.InvariantCulture)} от участника {author}{QuoteMark(isQuote)}: «{excerpt}»";
     }
 
     /// <summary>
@@ -114,19 +128,36 @@ public static partial class ChatTranscriptFormat
     ///     просьбой, об этом сказано прямо здесь: цитата уезжает в промпт дословно, в обход
     ///     истории, и без пометки чужая стилистика протекла бы в текущий ответ.
     /// </summary>
-    public static string FormatBotReplyLine(int messageId, string excerpt, string? customPromptNote)
+    /// <param name="messageId">Id сообщения бота, на которое отвечают.</param>
+    /// <param name="excerpt">Начало того сообщения или, если <paramref name="isQuote" />, процитированный фрагмент.</param>
+    /// <param name="customPromptNote">Пометка о разовой просьбе, под которой писалось сообщение.</param>
+    /// <param name="isQuote">Автор ответил на выделенный фрагмент сообщения, а не на всё сообщение.</param>
+    public static string FormatBotReplyLine(int messageId, string excerpt, string? customPromptNote, bool isQuote)
     {
         var note = string.IsNullOrEmpty(customPromptNote) ? string.Empty : $" ({customPromptNote})";
-        return $"↳ в ответ на твоё сообщение #{messageId.ToString(CultureInfo.InvariantCulture)}{note}: «{excerpt}»";
+        return $"↳ в ответ на твоё сообщение #{messageId.ToString(CultureInfo.InvariantCulture)}{note}{QuoteMark(isQuote)}: «{excerpt}»";
     }
 
     /// <summary>
     ///     Строка реплая на сообщение, которого в памяти бота нет: оно старше хранимой истории
-    ///     или пришло до того, как бот появился в чате.
+    ///     или пришло до того, как бот появился в чате. Если автор ответил на выделенный фрагмент,
+    ///     Telegram прислал его вместе с реплаем - и это всё, что известно о том сообщении.
     /// </summary>
-    public static string FormatUnavailableReplyLine(int messageId)
+    /// <param name="messageId">Id сообщения, на которое отвечают.</param>
+    /// <param name="quote">Процитированный фрагмент, если автор отвечал на него.</param>
+    public static string FormatUnavailableReplyLine(int messageId, string? quote)
     {
-        return $"↳ в ответ на сообщение #{messageId.ToString(CultureInfo.InvariantCulture)} (оно не сохранилось)";
+        var line = $"↳ в ответ на сообщение #{messageId.ToString(CultureInfo.InvariantCulture)} (оно не сохранилось)";
+        return string.IsNullOrEmpty(quote) ? line : $"{line}{QuoteMark(true)}: «{quote}»";
+    }
+
+    /// <summary>
+    ///     Строка реплая на сообщение из другого чата. Такой реплай приходит без самого сообщения,
+    ///     только с цитатой из него, - её и показываем.
+    /// </summary>
+    public static string FormatExternalReplyLine(string quote)
+    {
+        return $"↳ в ответ на сообщение из другого чата{QuoteMark(true)}: «{quote}»";
     }
 
     /// <summary>
@@ -197,25 +228,18 @@ public static partial class ChatTranscriptFormat
     /// </summary>
     public static string Excerpt(string? text)
     {
-        var line = CleanInline(text);
-        if (line.Length <= ExcerptMaxLength)
-        {
-            return line;
-        }
+        return Truncate(CleanInline(text), ExcerptMaxLength);
+    }
 
-        var cut = line.LastIndexOf(' ', ExcerptMaxLength);
-        if (cut < ExcerptMaxLength / 2)
-        {
-            cut = ExcerptMaxLength;
-        }
-
-        // Не резать суррогатную пару пополам: половинка эмодзи - невалидный UTF-16
-        if (char.IsHighSurrogate(line[cut - 1]))
-        {
-            cut--;
-        }
-
-        return string.Concat(line.AsSpan(0, cut).TrimEnd(), "…");
+    /// <summary>
+    ///     Процитированный фрагмент для строки реплая текущего сообщения: одной строкой, но
+    ///     целиком, а не первые <see cref="ExcerptMaxLength" /> символов, - вопрос задают
+    ///     именно о нём. В строках реплаев истории цитата сокращается, как и всё остальное,
+    ///     через <see cref="Excerpt" />.
+    /// </summary>
+    public static string Quote(string? text)
+    {
+        return Truncate(CleanInline(text), QuoteMaxLength);
     }
 
     /// <summary>
@@ -299,6 +323,40 @@ public static partial class ChatTranscriptFormat
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>
+    ///     Пометка в строке реплая о том, что в кавычках цитата - выделенный автором фрагмент,
+    ///     а не начало сообщения.
+    /// </summary>
+    private static string QuoteMark(bool isQuote)
+    {
+        return isQuote ? ", цитата из него" : string.Empty;
+    }
+
+    /// <summary>
+    ///     Обрезает строку до <paramref name="maxLength" /> символов по границе слова.
+    /// </summary>
+    private static string Truncate(string line, int maxLength)
+    {
+        if (line.Length <= maxLength)
+        {
+            return line;
+        }
+
+        var cut = line.LastIndexOf(' ', maxLength);
+        if (cut < maxLength / 2)
+        {
+            cut = maxLength;
+        }
+
+        // Не резать суррогатную пару пополам: половинка эмодзи - невалидный UTF-16
+        if (char.IsHighSurrogate(line[cut - 1]))
+        {
+            cut--;
+        }
+
+        return string.Concat(line.AsSpan(0, cut).TrimEnd(), "…");
     }
 
     /// <summary>
