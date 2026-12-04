@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -49,13 +48,6 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     private readonly IMediaPreparer _preparer;
     private readonly IMediaRecognitionQueues _queues;
     private readonly ITelegramMessageStorage _storage;
-
-    /// <summary>
-    ///     Сообщения, задания по которым подчистка уже переставила в очередь или которые сейчас
-    ///     обрабатываются, - подчистка их пропускает.
-    /// </summary>
-    private readonly ConcurrentDictionary<Guid, byte> _inFlightMessages = new();
-
     private readonly TimeProvider _timeProvider;
 
     public MediaRecognitionBackgroundService(
@@ -125,9 +117,11 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     ///     Подбирает и не описанное с прошлого запуска, и не поместившееся в переполненную очередь,
     ///     и отложенное после временного сбоя: в базе такие вложения висят в состоянии
     ///     <see cref="DbMediaRecognitionStatus.Pending" />. Вложение остаётся Pending всё время,
-    ///     пока задание стоит в очереди и обрабатывается, поэтому уже переставленное подчистка
-    ///     пропускает: иначе на разгребании длинной очереди каждый проход набивал бы её копиями
-    ///     того, что в ней и так лежит. Что в очередь не встало, подчистка не запоминает - его
+    ///     пока задание стоит в очереди и обрабатывается, - кто бы его ни поставил, диспетчер при
+    ///     приёме или сама подчистка. Копию такого задания очередь не ставит
+    ///     (<see cref="IMediaRecognitionQueues.TryEnqueue" />): иначе каждый проход набивал бы её
+    ///     тем, что в ней и так лежит, а вложение после временного сбоя сжигало бы следующую
+    ///     попытку сразу, а не через проход. Что в очередь не встало, подчистка не запоминает - его
     ///     подберёт следующий проход.
     /// </remarks>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -138,7 +132,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
             try
             {
                 var unfinishedMessages = await _storage.SelectMessagesWithUnfinishedMediaAsync([.. _queues.Readers.Keys], stoppingToken);
-                var requeued = 0;
+                var queued = 0;
                 var deferred = 0;
                 foreach (var unfinishedMessage in unfinishedMessages)
                 {
@@ -147,28 +141,20 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                         continue;
                     }
 
-                    var key = unfinishedMessage.Id;
-                    if (!_inFlightMessages.TryAdd(key, 0))
+                    if (_queues.TryEnqueue(unfinishedMessage.ChatId, new(unfinishedMessage)))
                     {
-                        continue;
-                    }
-
-                    var job = new MediaRecognitionJob(unfinishedMessage);
-                    if (_queues.TryEnqueue(unfinishedMessage.ChatId, job))
-                    {
-                        requeued++;
+                        queued++;
                     }
                     else
                     {
                         // В очередь не встало (переполнена) - пусть попробует следующий проход
-                        _inFlightMessages.TryRemove(key, out _);
                         deferred++;
                     }
                 }
 
-                if (requeued > 0)
+                if (queued > 0)
                 {
-                    Log.UnfinishedMediaRequeued(_logger, requeued);
+                    Log.UnfinishedMediaQueued(_logger, queued);
                 }
 
                 if (deferred > 0)
@@ -242,9 +228,6 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     private async Task HandleJobAsync(MediaRecognitionJob job, CancellationToken cancellationToken)
     {
         Log.HandlingJob(_logger, job.ChatId, job.MessageId);
-        // Задание, поставленное при приёме сообщения, подчистка не помечала: пока оно
-        // обрабатывается, повторная постановка того же сообщения только сожгла бы лишнюю попытку
-        _inFlightMessages.TryAdd(job.StoredMessageId, 0);
         try
         {
             // Перечитываем строку из базы: статус вложений могли изменить соседние задания
@@ -284,9 +267,10 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         }
         finally
         {
-            // Задание разобрано - подчистка снова вправе переставить сообщение, если что-то
-            // осталось Pending (например, отложено после временного сбоя)
-            _inFlightMessages.TryRemove(job.StoredMessageId, out _);
+            // Задание разобрано - очередь снимает с сообщения свою отметку, и подчистка снова
+            // вправе поставить его, если что-то осталось Pending (например, отложено после
+            // временного сбоя)
+            job.MarkHandled();
         }
     }
 
@@ -351,7 +335,13 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                 : MarkFailed(media);
         }
 
-        var prepared = await _preparer.PrepareAsync(media, MediaPreparationSource.FileOrThumbnail, cancellationToken);
+        // Пока попытки есть, временный сбой с самим файлом - повод попробовать его же в следующий
+        // раз, а не соглашаться на превью: описание по одному кадру стало бы окончательным.
+        // На последней попытке берём то, что есть
+        var source = attempt < _options.MaxAttempts
+            ? MediaPreparationSource.FileOrThumbnailOnPermanentFailure
+            : MediaPreparationSource.FileOrThumbnail;
+        var prepared = await _preparer.PrepareAsync(media, source, cancellationToken);
         if (prepared.IsFailed)
         {
             return SettleFailure(context, media, cached, prepared.IsTransientFailure, attempt);
@@ -569,8 +559,8 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         [LoggerMessage(Level = LogLevel.Warning, Message = "Gave up describing attachment {FileUniqueId} of message {MessageId} in chat {ChatId}, transient failure: {IsTransient}")]
         public static partial void DescriptionFailed(ILogger logger, long chatId, int messageId, string fileUniqueId, bool isTransient);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "Requeued {RequeuedCount} message(s) with attachments left unfinished")]
-        public static partial void UnfinishedMediaRequeued(ILogger logger, int requeuedCount);
+        [LoggerMessage(Level = LogLevel.Information, Message = "{QueuedCount} message(s) with attachments left unfinished are queued for description")]
+        public static partial void UnfinishedMediaQueued(ILogger logger, int queuedCount);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "{DeferredCount} message(s) with attachments left unfinished did not fit into full queues, the next sweep will retry")]
         public static partial void UnfinishedMediaDeferred(ILogger logger, int deferredCount);

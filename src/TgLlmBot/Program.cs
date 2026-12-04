@@ -120,6 +120,12 @@ public partial class Program
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public static async Task<int> Main(string[] args)
     {
+        if (AnimatedStickerRenderWorker.IsWorkerInvocation(args))
+        {
+            // Дочерний процесс отрисовки анимированного стикера: ни хоста, ни конфигурации ему не нужно
+            return AnimatedStickerRenderWorker.RunInCurrentProcess();
+        }
+
         var exitCode = 0;
         Console.OutputEncoding = Encoding.UTF8;
         try
@@ -384,8 +390,8 @@ public partial class Program
         // описывать надо все картинки чата, а не только те, что пришли вместе с обращением к боту
         builder.Services.AddSingleton<ITelegramMediaDownloader, DefaultTelegramMediaDownloader>();
         // Анимированные стикеры (TGS) не откроет ни один декодер видео - их кадры рисуются на месте
-        // (с проверкой анимации и бюджетом времени) и собираются в видео, остальное подготовщик
-        // отдаёт модели как есть
+        // (с проверкой анимации, в дочернем процессе с бюджетом времени и памяти) и собираются
+        // в видео, остальное подготовщик отдаёт модели как есть
         builder.Services.AddSingleton(new DefaultAnimatedStickerRendererOptions(AnimatedStickerRenderTimeout));
         builder.Services.AddSingleton<IAnimatedStickerRenderer, DefaultAnimatedStickerRenderer>();
         builder.Services.AddSingleton<IMediaPreparer, DefaultMediaPreparer>();

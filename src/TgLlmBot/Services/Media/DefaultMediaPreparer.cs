@@ -27,7 +27,10 @@ namespace TgLlmBot.Services.Media;
 ///         на это есть и OpenCV, и вычислительные ресурсы. Анимированный стикер (TGS) не откроет ни
 ///         один декодер видео, поэтому его кадры рисуются здесь, на месте, и собираются в MJPEG-AVI.
 ///         Если с основным файлом не сложилось, в дело идёт статическое превью от Telegram:
-///         один кадр в истории всё равно лучше, чем "разглядеть не удалось".
+///         один кадр в истории всё равно лучше, чем "разглядеть не удалось". Фоновому описанию,
+///         у которого есть следующие попытки, превью после временного сбоя не нужно
+///         (<see cref="MediaPreparationSource.FileOrThumbnailOnPermanentFailure" />): описание
+///         по одному кадру стало бы окончательным, а сам файл через пять минут, скорее всего, скачается.
 ///     </para>
 ///     <para>
 ///         Файл больше 20 МБ Bot API не отдаёт, поэтому такой по размеру из метаданных
@@ -83,7 +86,8 @@ public partial class DefaultMediaPreparer : IMediaPreparer
         }
 
         var mainFileFailedTransiently = false;
-        if (source is MediaPreparationSource.FileOrThumbnail && !string.IsNullOrEmpty(media.DownloadFileId))
+        if (source is MediaPreparationSource.FileOrThumbnail or MediaPreparationSource.FileOrThumbnailOnPermanentFailure
+            && !string.IsNullOrEmpty(media.DownloadFileId))
         {
             if (media.FileSize is { } fileSize && fileSize > TelegramFileLimits.MaxDownloadBytes)
             {
@@ -98,9 +102,17 @@ public partial class DefaultMediaPreparer : IMediaPreparer
                     return prepared;
                 }
 
+                mainFileFailedTransiently = prepared.IsTransientFailure;
+                if (mainFileFailedTransiently && source is MediaPreparationSource.FileOrThumbnailOnPermanentFailure)
+                {
+                    // Сеть, Telegram или занятый рендерер подвели ненадолго: сам файл стоит
+                    // попробовать ещё раз, а описание по превью стало бы окончательным
+                    Log.MainFileDeferred(_logger, media.FileUniqueId, media.Kind);
+                    return MediaOperationResult<PreparedMedia>.TransientFailure();
+                }
+
                 // Не поехало: файл не скачался, формат не опознался или оказался тем, чего модель
                 // не видит (по виду из чата не угадать, например, GIF внутри гифки) - остаётся превью
-                mainFileFailedTransiently = prepared.IsTransientFailure;
                 Log.MainFileNotShowable(_logger, media.FileUniqueId, media.Kind);
             }
         }
@@ -192,6 +204,9 @@ public partial class DefaultMediaPreparer : IMediaPreparer
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Main file of {Kind} {FileUniqueId} gave nothing showable, trying its thumbnail")]
         public static partial void MainFileNotShowable(ILogger logger, string fileUniqueId, DbMediaKind kind);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Main file of {Kind} {FileUniqueId} failed transiently, it is left for a later attempt instead of the thumbnail")]
+        public static partial void MainFileDeferred(ILogger logger, string fileUniqueId, DbMediaKind kind);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Main file of {Kind} {FileUniqueId} has {FileSize} bytes, more than Bot API serves ({MaxFileSize}), trying its thumbnail")]
         public static partial void MainFileTooLarge(ILogger logger, string fileUniqueId, DbMediaKind kind, long fileSize, int maxFileSize);

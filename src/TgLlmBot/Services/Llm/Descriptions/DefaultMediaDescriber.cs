@@ -107,7 +107,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
 
     private const string RenderedAnimationNote =
         "Анимированный стикер перерисован в короткое видео - это вся анимация целиком, от начала до конца. "
-        + "Белый фон получился при отрисовке, частью стикера он не является: фон описывать не нужно.";
+        + PreparedMedia.RenderedAnimationBackgroundNote;
 
     private const string TransparentBackgroundNote =
         "Прозрачный фон стикера на кадрах может выглядеть чёрным - это не часть рисунка, фон описывать не нужно.";
@@ -298,7 +298,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
             case PreparedMediaKind.Image:
                 return request.IsAnimated ? StaticFrameNote : null;
             case PreparedMediaKind.VideoFile when request.Media.Animation is not null:
-                // Видео собрано из кадров анимированного стикера, отрисованных у себя на белом
+                // Видео собрано из кадров анимированного стикера, отрисованных у себя на сером
                 return RenderedAnimationNote;
             case PreparedMediaKind.VideoFile:
                 return request.Kind is DbMediaKind.Sticker ? TransparentBackgroundNote : VideoFileNote;

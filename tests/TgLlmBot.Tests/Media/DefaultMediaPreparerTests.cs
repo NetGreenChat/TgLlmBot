@@ -71,6 +71,52 @@ public class DefaultMediaPreparerTests
     }
 
     [Fact]
+    public async Task PrepareAsync_LeavesTransientMainFileFailureForLaterAttemptInsteadOfThumbnail()
+    {
+        var downloader = new ScriptedDownloader(
+            ("video", MediaOperationResult<DownloadedMedia>.TransientFailure()),
+            ("thumbnail", Downloaded(Jpeg, MediaFormat.Jpeg)));
+        var preparer = CreatePreparer(downloader);
+
+        var prepared = await preparer.PrepareAsync(Video(fileSize: 1000), MediaPreparationSource.FileOrThumbnailOnPermanentFailure, TestContext.Current.CancellationToken);
+
+        // Telegram сбоит ненадолго: описание по превью стало бы окончательным, лучше повторить
+        // попытку с самим файлом - превью даже не качается
+        Assert.True(prepared.IsFailed);
+        Assert.True(prepared.IsTransientFailure);
+        Assert.Equal("video", Assert.Single(downloader.Requested));
+    }
+
+    [Fact]
+    public async Task PrepareAsync_TakesThumbnailWhenMainFileIsUnusableForGood()
+    {
+        var downloader = new ScriptedDownloader(
+            ("video", MediaOperationResult<DownloadedMedia>.PermanentFailure()),
+            ("thumbnail", Downloaded(Jpeg, MediaFormat.Jpeg)));
+        var preparer = CreatePreparer(downloader);
+
+        var prepared = await preparer.PrepareAsync(Video(fileSize: 1000), MediaPreparationSource.FileOrThumbnailOnPermanentFailure, TestContext.Current.CancellationToken);
+
+        Assert.False(prepared.IsFailed);
+        Assert.True(prepared.Value.IsThumbnailFallback);
+    }
+
+    [Fact]
+    public async Task PrepareAsync_FileOrThumbnailTakesThumbnailEvenAfterTransientFailure()
+    {
+        // Ответ бота ждать следующей попытки не может: ему превью нужно сразу
+        var downloader = new ScriptedDownloader(
+            ("video", MediaOperationResult<DownloadedMedia>.TransientFailure()),
+            ("thumbnail", Downloaded(Jpeg, MediaFormat.Jpeg)));
+        var preparer = CreatePreparer(downloader);
+
+        var prepared = await preparer.PrepareAsync(Video(fileSize: 1000), MediaPreparationSource.FileOrThumbnail, TestContext.Current.CancellationToken);
+
+        Assert.False(prepared.IsFailed);
+        Assert.True(prepared.Value.IsThumbnailFallback);
+    }
+
+    [Fact]
     public async Task PrepareAsync_ThumbnailOnlyDoesNotTouchMainFile()
     {
         var downloader = new ScriptedDownloader(("thumbnail", Downloaded(Jpeg, MediaFormat.Jpeg)));

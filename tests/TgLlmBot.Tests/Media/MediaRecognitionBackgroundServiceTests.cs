@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using TgLlmBot.BackgroundServices;
@@ -16,6 +17,10 @@ public class MediaRecognitionBackgroundServiceTests
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(5);
 
     private static readonly long[] BothChats = [1, 2];
+
+    private static readonly byte[] Jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, (byte) 'J', (byte) 'F', (byte) 'I', (byte) 'F', 0, 1, 1, 0xFF, 0xD9];
+
+    private static readonly byte[] Mp4 = [0, 0, 0, 0x18, (byte) 'f', (byte) 't', (byte) 'y', (byte) 'p', (byte) 'i', (byte) 's', (byte) 'o', (byte) 'm'];
 
     [Fact]
     public async Task Sweep_PicksUpJobsThatDidNotFitIntoFullQueue()
@@ -42,6 +47,38 @@ public class MediaRecognitionBackgroundServiceTests
         Assert.Equal(10, describer.Calls);
         Assert.All(media, x => Assert.Equal(DbMediaRecognitionStatus.Ready, storage.GetMedia(x.Id).Status));
         Assert.All(media, x => Assert.Equal(1, storage.GetMedia(x.Id).Attempts));
+    }
+
+    [Fact]
+    public async Task Sweep_DoesNotDuplicateJobsQueuedAtIntake()
+    {
+        var storage = new InMemoryMessageStorage();
+        var first = storage.AddMessage(1, 1, Photo("first"));
+        var second = storage.AddMessage(1, 2, Photo("second"));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var describer = new ScriptedMediaDescriber(
+            static (_, call) => call is 1 ? MediaDescriptionResult.Described("первое") : MediaDescriptionResult.TransientFailure(),
+            gate.Task);
+        using var harness = new Harness(storage, describer: describer);
+        // Как при приёме сообщений: задания ставит диспетчер, подчистка о них не знает
+        Assert.True(harness.Queues.TryEnqueue(1, new(await LoadMessageAsync(storage, first))));
+        Assert.True(harness.Queues.TryEnqueue(1, new(await LoadMessageAsync(storage, second))));
+        await harness.StartAsync();
+
+        // Первый проход подчистки проходит, пока первое задание в работе, а второе ждёт
+        await harness.WaitForSweepPauseAsync();
+        gate.SetResult();
+        await Eventually.TrueAsync(() => describer.Calls is 2);
+
+        // Копии второго задания нет: после временного сбоя следующая попытка - на следующем
+        // проходе, а не сразу вслед за первой
+        Assert.False(await Eventually.WithinAsync(() => describer.Calls > 2, TimeSpan.FromMilliseconds(500)));
+        Assert.Equal(1, storage.GetMedia(second.Id).Attempts);
+        Assert.Equal(DbMediaRecognitionStatus.Pending, storage.GetMedia(second.Id).Status);
+        await harness.SweepUntilAsync(() => storage.GetMedia(second.Id).Attempts is 2);
+        await harness.StopAsync();
+        Assert.Equal(1, storage.GetMedia(first.Id).Attempts);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, storage.GetMedia(first.Id).Status);
     }
 
     [Fact]
@@ -146,11 +183,62 @@ public class MediaRecognitionBackgroundServiceTests
         Assert.Equal(DbMediaRecognitionStatus.Ready, stored.Status);
         Assert.Equal("описание по превью", stored.ShortDescription);
         Assert.Equal(
-            new[] { MediaPreparationSource.FileOrThumbnail, MediaPreparationSource.ThumbnailOnly },
+            new[] { MediaPreparationSource.FileOrThumbnailOnPermanentFailure, MediaPreparationSource.ThumbnailOnly },
             harness.Preparer.Sources.ToArray());
         // Описание с превью кэшируется как неокончательное
         var entry = Assert.Single(cache.Stored);
         Assert.True(entry.IsFallback);
+    }
+
+    [Fact]
+    public async Task TransientMainFileFailure_IsRetriedBeforeSettlingForThumbnail()
+    {
+        var storage = new InMemoryMessageStorage();
+        var media = storage.AddMessage(1, 1, VideoWithThumbnail());
+        // Telegram на основном файле сбоит (5xx, сеть), превью отдаёт
+        var downloader = new FlakyDownloader(static (fileId, _) => fileId is "video-file"
+            ? MediaOperationResult<DownloadedMedia>.TransientFailure()
+            : Downloaded(Jpeg, MediaFormat.Jpeg));
+        var describer = new ScriptedMediaDescriber(static (request, _) => MediaDescriptionResult.Described(request.Media.IsThumbnailFallback ? "один кадр" : "всё видео"));
+        using var harness = new Harness(storage, describer: describer, mediaPreparer: CreateRealPreparer(downloader));
+        await harness.StartAsync();
+
+        // Первые попытки не соглашаются на превью: описание по нему стало бы окончательным
+        await Eventually.TrueAsync(() => storage.GetMedia(media.Id).Attempts is 1);
+        await harness.SweepUntilAsync(() => storage.GetMedia(media.Id).Attempts is 2);
+        Assert.Equal(DbMediaRecognitionStatus.Pending, storage.GetMedia(media.Id).Status);
+        Assert.Equal(0, describer.Calls);
+        Assert.DoesNotContain("thumbnail-file", downloader.Requested);
+
+        // На последней попытке берётся то, что есть
+        await harness.SweepUntilAsync(() => storage.PendingCount is 0);
+        await harness.StopAsync();
+        var stored = storage.GetMedia(media.Id);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, stored.Status);
+        Assert.Equal("один кадр", stored.ShortDescription);
+        Assert.Equal(MaxAttempts, stored.Attempts);
+    }
+
+    [Fact]
+    public async Task TransientMainFileFailure_GetsFullDescriptionOnceFileDownloads()
+    {
+        var storage = new InMemoryMessageStorage();
+        var media = storage.AddMessage(1, 1, VideoWithThumbnail());
+        var downloader = new FlakyDownloader(static (fileId, call) => fileId is "video-file"
+            ? call is 1 ? MediaOperationResult<DownloadedMedia>.TransientFailure() : Downloaded(Mp4, MediaFormat.Mp4)
+            : Downloaded(Jpeg, MediaFormat.Jpeg));
+        var describer = new ScriptedMediaDescriber(static (request, _) => MediaDescriptionResult.Described(request.Media.IsThumbnailFallback ? "один кадр" : "всё видео"));
+        using var harness = new Harness(storage, describer: describer, mediaPreparer: CreateRealPreparer(downloader));
+        await harness.StartAsync();
+
+        await Eventually.TrueAsync(() => storage.GetMedia(media.Id).Attempts is 1);
+        await harness.SweepUntilAsync(() => storage.PendingCount is 0);
+        await harness.StopAsync();
+        var stored = storage.GetMedia(media.Id);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, stored.Status);
+        Assert.Equal("всё видео", stored.ShortDescription);
+        Assert.Equal(2, stored.Attempts);
+        Assert.DoesNotContain("thumbnail-file", downloader.Requested);
     }
 
     [Fact]
@@ -271,6 +359,43 @@ public class MediaRecognitionBackgroundServiceTests
         Assert.All(cache.Stored, static x => Assert.Equal("same-sticker", x.FileUniqueId));
     }
 
+    private static DbChatMessageMedia VideoWithThumbnail()
+    {
+        return new()
+        {
+            Kind = DbMediaKind.Video,
+            FileUniqueId = "video",
+            DownloadFileId = "video-file",
+            ThumbnailFileId = "thumbnail-file",
+            IsAnimated = true,
+            FileSize = 1000,
+            Status = DbMediaRecognitionStatus.Pending
+        };
+    }
+
+    private static MediaOperationResult<DownloadedMedia> Downloaded(byte[] content, MediaFormat format)
+    {
+        return MediaOperationResult<DownloadedMedia>.Success(new(content, format));
+    }
+
+    /// <summary>
+    ///     Настоящий подготовщик поверх скачивания, которое отвечает, как скажет тест.
+    /// </summary>
+    private static DefaultMediaPreparer CreateRealPreparer(ITelegramMediaDownloader downloader)
+    {
+        var renderer = new DefaultAnimatedStickerRenderer(
+            new DefaultAnimatedStickerRendererOptions(TimeSpan.FromSeconds(30)),
+            TimeProvider.System,
+            NullLogger<DefaultAnimatedStickerRenderer>.Instance);
+        return new(downloader, renderer, Capabilities(image: true, video: true), NullLogger<DefaultMediaPreparer>.Instance);
+    }
+
+    private static async Task<DbChatMessage> LoadMessageAsync(InMemoryMessageStorage storage, DbChatMessageMedia media)
+    {
+        return await storage.SelectMessageByIdAsync(media.ChatMessageId, TestContext.Current.CancellationToken)
+               ?? throw new InvalidOperationException("Message is not stored.");
+    }
+
     private static DbChatMessageMedia Photo(string fileUniqueId)
     {
         return new()
@@ -305,6 +430,25 @@ public class MediaRecognitionBackgroundServiceTests
     }
 
     /// <summary>
+    ///     Скачивание, которое отвечает, как скажет тест, - по идентификатору файла и номеру
+    ///     обращения к нему.
+    /// </summary>
+    private sealed class FlakyDownloader(Func<string, int, MediaOperationResult<DownloadedMedia>> download) : ITelegramMediaDownloader
+    {
+        private readonly ConcurrentDictionary<string, int> _calls = new(StringComparer.Ordinal);
+        private readonly ConcurrentQueue<string> _requested = new();
+
+        public string[] Requested => [.. _requested];
+
+        public Task<MediaOperationResult<DownloadedMedia>> DownloadAsync(string fileId, CancellationToken cancellationToken)
+        {
+            _requested.Enqueue(fileId);
+            var call = _calls.AddOrUpdate(fileId, 1, static (_, previous) => previous + 1);
+            return Task.FromResult(download(fileId, call));
+        }
+    }
+
+    /// <summary>
     ///     Фоновый сервис со всеми зависимостями в памяти и управляемыми часами.
     /// </summary>
     private sealed class Harness : IDisposable
@@ -319,18 +463,19 @@ public class MediaRecognitionBackgroundServiceTests
             InMemoryDescriptionCache? cache = null,
             LlmCapabilitiesConfiguration? capabilities = null,
             int queueCapacity = 200,
-            long[]? chatIds = null)
+            long[]? chatIds = null,
+            IMediaPreparer? mediaPreparer = null)
         {
             Preparer = preparer ?? new ScriptedMediaPreparer();
             Describer = describer ?? new ScriptedMediaDescriber();
-            var queues = new DefaultMediaRecognitionQueues(
+            Queues = new(
                 new(new HashSet<long>(chatIds ?? [1]), queueCapacity),
                 NullLogger<DefaultMediaRecognitionQueues>.Instance);
             _service = new(
                 new(SweepInterval, "bot", MaxAttempts),
                 Time,
-                queues,
-                Preparer,
+                Queues,
+                mediaPreparer ?? Preparer,
                 Describer,
                 cache ?? new InMemoryDescriptionCache(),
                 storage,
@@ -339,6 +484,8 @@ public class MediaRecognitionBackgroundServiceTests
         }
 
         public ObservableFakeTime Time { get; } = new();
+
+        public DefaultMediaRecognitionQueues Queues { get; }
 
         public ScriptedMediaPreparer Preparer { get; }
 
