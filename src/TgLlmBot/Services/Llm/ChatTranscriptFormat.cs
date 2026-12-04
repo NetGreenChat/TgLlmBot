@@ -344,7 +344,7 @@ public static partial class ChatTranscriptFormat
             return line;
         }
 
-        var cut = line.LastIndexOf(' ', maxLength);
+        var cut = line.LastIndexOf(' ', maxLength, StringComparison.Ordinal);
         if (cut < maxLength / 2)
         {
             cut = maxLength;
