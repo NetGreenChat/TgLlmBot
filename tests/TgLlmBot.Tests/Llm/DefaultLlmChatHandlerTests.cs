@@ -14,6 +14,7 @@ using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Multimodal;
 using TgLlmBot.Services.Media;
+using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.Markdown;
 using TgLlmBot.Tests.Llm.Fakes;
 
@@ -386,7 +387,11 @@ public class DefaultLlmChatHandlerTests
         var roles = document.RootElement.GetProperty("messages").EnumerateArray().Select(static x => x.GetProperty("role").GetString()).ToArray();
         Assert.Equal(["system", "user"], roles);
         var text = LastUserText(setup.Llm.Requests[0]);
-        Assert.Contains("скрытое служебное сообщение бота, его видел только Иван (@ivan), остальные участники - нет: «❌ Превышен лимит сообщений»", text, StringComparison.Ordinal);
+        // Бот видит и картинку, которую показал вместе с отказом: её описание известно заранее
+        Assert.Contains(
+            "скрытое служебное сообщение бота, его видел только Иван (@ivan), остальные участники - нет: «❌ Превышен лимит сообщений»; к нему приложено вложение - картинка: " + EmbeddedResources.Stop.Description + "]",
+            text,
+            StringComparison.Ordinal);
         Assert.DoesNotContain("#0 ", text, StringComparison.Ordinal);
     }
 

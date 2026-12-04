@@ -3,7 +3,9 @@ using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.Commands.ChatWithLlm;
 using TgLlmBot.Commands.ChatWithLlm.Services;
+using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.Llm;
+using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.Markdown;
 using TgLlmBot.Tests.Llm.Fakes;
 
@@ -165,6 +167,27 @@ public class LlmResponseDeliveryTests
         await delivery.DeliverAnswerAsync(Command(), "ответ", customPrompt, new(), TestContext.Current.CancellationToken);
 
         Assert.All(storage.Stored, x => Assert.Same(customPrompt, x.CustomPrompt));
+    }
+
+    [Fact]
+    public async Task SendLimitExceeded_StoresKnownDescriptionOfStopPicture()
+    {
+        using var telegram = new FakeTelegramApi();
+        var storage = new FakeMessageStorage();
+        var delivery = CreateDelivery(telegram, storage, []);
+
+        await delivery.SendLimitExceededAsync(Command(), TestContext.Current.CancellationToken);
+
+        var call = Assert.Single(telegram.Calls);
+        Assert.Equal("sendPhoto", call.Method);
+        var stored = Assert.Single(storage.History);
+        Assert.True(stored.IsEphemeral);
+        // Картинку отказа бот знает сам: описание записано сразу, и подчистке нечего отдавать vision-модели
+        var photo = Assert.Single(stored.Media);
+        Assert.Equal(DbMediaRecognitionStatus.Ready, photo.Status);
+        Assert.Equal(EmbeddedResources.Stop.Description, photo.ShortDescription);
+        var update = Assert.Single(storage.UpdatedMedia);
+        Assert.Equal(photo.Id, update.Id);
     }
 
     private static LlmResponseDelivery CreateDelivery(FakeTelegramApi telegram, FakeMessageStorage storage, string[] parts)

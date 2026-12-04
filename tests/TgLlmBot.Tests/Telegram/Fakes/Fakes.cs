@@ -153,9 +153,30 @@ internal sealed class RecordingMessageStorage : ITelegramMessageStorage
         throw new NotSupportedException();
     }
 
+    /// <summary>
+    ///     Вложения, которым записывали состояние и описание.
+    /// </summary>
+    public ConcurrentQueue<DbChatMessageMedia> UpdatedMedia { get; } = new();
+
+    /// <summary>
+    ///     Если задано - запись описаний вложений падает с этим исключением.
+    /// </summary>
+    public Exception? FailUpdateWith { get; set; }
+
     public Task UpdateMediaAsync(DbChatMessageMedia[] media, CancellationToken cancellationToken)
     {
-        throw new NotSupportedException();
+        ArgumentNullException.ThrowIfNull(media);
+        if (FailUpdateWith is { } failure)
+        {
+            throw failure;
+        }
+
+        foreach (var item in media)
+        {
+            UpdatedMedia.Enqueue(item);
+        }
+
+        return Task.CompletedTask;
     }
 }
 

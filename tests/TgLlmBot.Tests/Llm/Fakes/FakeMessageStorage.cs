@@ -2,6 +2,7 @@ using Telegram.Bot.Types;
 using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Llm;
+using TgLlmBot.Services.Media;
 
 namespace TgLlmBot.Tests.Llm.Fakes;
 
@@ -51,9 +52,18 @@ internal sealed class FakeMessageStorage : ITelegramMessageStorage
             customPrompt.Scope,
             customPrompt.UserId)
         {
+            Id = Guid.NewGuid(),
             EphemeralMessageId = message.EphemeralMessageId,
             EphemeralReceiverUserId = message.ReceiverUser?.Id
         };
+        // Вложения - как у настоящего хранилища, с идентификаторами "из базы"
+        foreach (var media in TelegramMessageMediaExtractor.Extract(message))
+        {
+            media.Id = Guid.NewGuid();
+            media.ChatMessageId = row.Id;
+            row.Media.Add(media);
+        }
+
         History.Add(row);
         return Task.FromResult(row);
     }
@@ -131,8 +141,23 @@ internal sealed class FakeMessageStorage : ITelegramMessageStorage
         return Task.FromResult(1);
     }
 
+    /// <summary>
+    ///     Что записывали вложениям: идентификатор, состояние и описание.
+    /// </summary>
+    public List<(Guid Id, DbMediaRecognitionStatus Status, string? ShortDescription)> UpdatedMedia { get; } = [];
+
     public Task UpdateMediaAsync(DbChatMessageMedia[] media, CancellationToken cancellationToken)
     {
+        foreach (var item in media)
+        {
+            UpdatedMedia.Add((item.Id, item.Status, item.ShortDescription));
+            foreach (var stored in History.SelectMany(static x => x.Media).Where(x => x.Id == item.Id && x.Id != Guid.Empty))
+            {
+                stored.Status = item.Status;
+                stored.ShortDescription = item.ShortDescription;
+            }
+        }
+
         return Task.CompletedTask;
     }
 }

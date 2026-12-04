@@ -2,6 +2,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.Services.Resources;
 
 namespace TgLlmBot.Commands.Shared.Replies;
 
@@ -36,13 +37,17 @@ public interface ITelegramCommandResponder
         CancellationToken cancellationToken);
 
     /// <summary>
-    ///     Отвечает на сообщение картинкой с необязательной подписью.
+    ///     Отвечает на сообщение встроенной картинкой бота с необязательной подписью.
     /// </summary>
+    /// <remarks>
+    ///     Что на картинке, бот знает и сам: её описание сразу записывается в историю, и
+    ///     vision-модель такую картинку не описывает. Не записалось - только запись в лог: тогда
+    ///     картинку опишет фоновое распознавание.
+    /// </remarks>
     /// <returns>Отправленное сообщение.</returns>
     Task<Message> ReplyWithPhotoAsync(
         Message request,
-        byte[] photo,
-        string fileName,
+        EmbeddedImage photo,
         string? caption,
         ParseMode parseMode,
         CancellationToken cancellationToken);
