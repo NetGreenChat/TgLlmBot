@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Net.Http;
@@ -35,22 +35,24 @@ public class DefaultGithubMcpClientFactory : IGithubMcpClientFactory
     public async Task<McpClient> CreateAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var client = await McpClient.CreateAsync(new StdioClientTransport(new()
+        var httpClient = _httpClientFactory.CreateClient(GithubHttpClientName);
+        var transport = new HttpClientTransport(
+            new HttpClientTransportOptions
             {
-                Command = _options.Command,
-                EnvironmentVariables = new Dictionary<string, string?>
+                Endpoint = _options.Endpoint,
+                Name = nameof(McpClientName.Github),
+                AdditionalHeaders = new Dictionary<string, string>
                 {
-                    { "GITHUB_PERSONAL_ACCESS_TOKEN", _options.GithubPat }
-                },
-                Arguments = new List<string>
-                {
-                    "stdio"
-                },
-                WorkingDirectory = _options.WorkingDirectory
-            }, _loggerFactory),
+                    { "Authorization", $"Bearer {_options.GithubPat}" }
+                }
+            },
+            httpClient,
+            _loggerFactory,
+            ownsHttpClient: false);
+        return await McpClient.CreateAsync(
+            transport,
             null,
             _loggerFactory,
             cancellationToken);
-        return client;
     }
 }

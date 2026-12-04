@@ -1,18 +1,15 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 
 namespace TgLlmBot.Configuration.Options.Mcp;
 
 public class McpGithubOptions
 {
+    public bool Enabled { get; set; } = true;
+
     [Required]
+    [MaxLength(2000)]
+    public string Endpoint { get; set; } = "https://api.githubcopilot.com/mcp/";
+
     [MaxLength(500)]
-    public string PersonalAccessToken { get; set; } = default!;
-
-    [Required]
-    [MaxLength(10000)]
-    public string WorkingDirectory { get; set; } = default!;
-
-    [Required]
-    [MaxLength(10000)]
-    public string Command { get; set; } = default!;
+    public string? PersonalAccessToken { get; set; }
 }
