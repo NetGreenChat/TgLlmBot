@@ -20,6 +20,9 @@ ij_formatter_enabled = false
 # Xml files
 [*.xml]
 indent_size = 2
+# YAML files (GitHub Actions workflows)
+[*.{yml,yaml}]
+indent_size = 2
 # C# files
 [{*.cs,*.cshtml}]
 # Indentation and spacing
@@ -339,7 +342,7 @@ dotnet_diagnostic.CA2000.severity = error
 # An asynchronous method awaits a Task directly.
 dotnet_diagnostic.CA2007.severity = suggestion
 # SYSLIB1006: Multiple logging methods cannot use the same event ID
-# Multiple methods annotated with the LoggerMessageAttribute are using the same event ID value. 
+# Multiple methods annotated with the LoggerMessageAttribute are using the same event ID value.
 # Event ID values must be unique within the scope of each assembly.
 dotnet_diagnostic.SYSLIB1006.severity = none
 

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using TgLlmBot.Configuration.Options;
 using TgLlmBot.Configuration.TypedConfiguration.DataAccess;
 using TgLlmBot.Configuration.TypedConfiguration.Llm;

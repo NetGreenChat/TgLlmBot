@@ -67,7 +67,8 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         TelegramBotClient bot,
         IChatClient chatClient,
         LlmCapabilitiesConfiguration capabilities,
-        [FromKeyedServices(ModelInfoFormatter.ToolServiceKey)] AIFunction modelInfoTool,
+        [FromKeyedServices(ModelInfoFormatter.ToolServiceKey)]
+        AIFunction modelInfoTool,
         IMediaPreparer preparer,
         IMediaGroupTracker mediaGroupTracker,
         ISystemPromptService systemPrompt,

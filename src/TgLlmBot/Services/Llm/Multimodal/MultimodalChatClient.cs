@@ -80,12 +80,13 @@ public sealed class MultimodalChatClient : DelegatingChatClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        if (messages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
+        var roundMessages = messages.ToList();
+        if (roundMessages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
         {
             throw new NotSupportedException("Streaming requests with attached media are not supported.");
         }
 
-        return base.GetStreamingResponseAsync(messages, options, cancellationToken);
+        return base.GetStreamingResponseAsync(roundMessages, options, cancellationToken);
     }
 
     private static ChatCompletionOptions CreatePatchedOptions(IReadOnlyList<ChatMessage> roundMessages, bool disableThinking)
@@ -188,7 +189,11 @@ public sealed class MultimodalChatClient : DelegatingChatClient
                 // увидеть раньше, чем текст о нём
                 var parts = new List<object>(media.Count + 1);
                 parts.AddRange(media.Select(BuildMediaPart));
-                parts.Add(new { type = "text", text });
+                parts.Add(new
+                {
+                    type = "text",
+                    text
+                });
                 result.Add(new Dictionary<string, object?>
                 {
                     ["role"] = role,
@@ -218,12 +223,18 @@ public sealed class MultimodalChatClient : DelegatingChatClient
             ? new
             {
                 type = "image_url",
-                image_url = new { url = media.DataUrl }
+                image_url = new
+                {
+                    url = media.DataUrl
+                }
             }
             : new
             {
                 type = "video_url",
-                video_url = new { url = media.DataUrl }
+                video_url = new
+                {
+                    url = media.DataUrl
+                }
             };
     }
 

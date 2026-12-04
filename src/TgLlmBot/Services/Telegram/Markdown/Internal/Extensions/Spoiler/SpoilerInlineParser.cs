@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Markdig.Helpers;
 using Markdig.Parsers;
 using Markdig.Renderers.Html;

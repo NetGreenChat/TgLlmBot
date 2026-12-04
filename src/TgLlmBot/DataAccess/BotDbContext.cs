@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Microsoft.EntityFrameworkCore;
 using TgLlmBot.DataAccess.EntityTypeConfigurations;
 using TgLlmBot.DataAccess.Models;

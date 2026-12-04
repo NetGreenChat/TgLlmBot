@@ -67,7 +67,11 @@ public static partial class ChatTranscriptFormat
     /// </summary>
     public static string FormatAuthor(long? userId, string? firstName, string? lastName, string? username)
     {
-        var name = string.Join(' ', new[] { CleanInline(firstName), CleanInline(lastName) }.Where(static x => x.Length > 0));
+        var name = string.Join(' ', new[]
+        {
+            CleanInline(firstName),
+            CleanInline(lastName)
+        }.Where(static x => x.Length > 0));
         var user = CleanInline(username).TrimStart('@');
         if (name.Length is 0 && user.Length is 0)
         {
@@ -344,7 +348,7 @@ public static partial class ChatTranscriptFormat
             return line;
         }
 
-        var cut = line.LastIndexOf(' ', maxLength);
+        var cut = line.LastIndexOf(' ', maxLength, StringComparison.Ordinal);
         if (cut < maxLength / 2)
         {
             cut = maxLength;

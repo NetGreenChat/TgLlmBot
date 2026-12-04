@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,8 +36,11 @@ public class DefaultSystemPromptService : ISystemPromptService
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbChatSystemPrompt.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbChatSystemPrompt.Prompt)}", (object?) systemPrompt?.Trim() ?? DBNull.Value));
+                [
+                    new NpgsqlParameter($"{nameof(DbChatSystemPrompt.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbChatSystemPrompt.Prompt)}", (object?) systemPrompt?.Trim() ?? DBNull.Value)
+                ],
+                cancellationToken);
         }
     }
 
@@ -79,9 +82,12 @@ public class DefaultSystemPromptService : ISystemPromptService
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.UserId)}", userId),
-                new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.Prompt)}", (object?) systemPrompt?.Trim() ?? DBNull.Value));
+                [
+                    new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.UserId)}", userId),
+                    new NpgsqlParameter($"{nameof(DbPersonalChatSystemPrompt.Prompt)}", (object?) systemPrompt?.Trim() ?? DBNull.Value)
+                ],
+                cancellationToken);
         }
     }
 

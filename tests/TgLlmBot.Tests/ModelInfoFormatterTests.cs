@@ -1,10 +1,7 @@
-using System;
 using System.Text.Json;
-using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using TgLlmBot.Commands.Model;
-using Xunit;
 
 namespace TgLlmBot.Tests;
 
@@ -90,9 +87,9 @@ public class ModelInfoFormatterTests
             .AddSingleton(modelOptions)
             .AddModelInfoTool();
 
-        using var serviceProvider = services.BuildServiceProvider();
+        await using var serviceProvider = services.BuildServiceProvider();
         var tool = serviceProvider.GetRequiredKeyedService<AIFunction>(ModelInfoFormatter.ToolServiceKey);
-        var result = await tool.InvokeAsync(new AIFunctionArguments());
+        var result = await tool.InvokeAsync(new AIFunctionArguments(), TestContext.Current.CancellationToken);
 
         var json = Assert.IsType<JsonElement>(result);
         Assert.Equal(JsonValueKind.Object, json.ValueKind);

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Threading;
@@ -36,8 +36,11 @@ public class DefaultTelegramKickedUsersStorage : ITelegramKickedUsersStorage
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbKickedUser.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbKickedUser.UserId)}", userId));
+                [
+                    new NpgsqlParameter($"{nameof(DbKickedUser.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbKickedUser.UserId)}", userId)
+                ],
+                cancellationToken);
         }
     }
 

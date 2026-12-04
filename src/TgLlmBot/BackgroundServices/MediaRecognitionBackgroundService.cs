@@ -256,7 +256,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                     historyLoaded = true;
                 }
 
-                var description = await DescribeAsync(row, media, relatedText, historyTranscript, cancellationToken);
+                var description = await DescribeAsync(media, relatedText, historyTranscript, cancellationToken);
                 if (description is not null)
                 {
                     media.ShortDescription = Truncate(description, MediaDescriptionLimits.ShortMaxLength);
@@ -295,7 +295,6 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     /// </summary>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     private async Task<string?> DescribeAsync(
-        DbChatMessage row,
         DbChatMessageMedia media,
         string? relatedText,
         string? historyTranscript,

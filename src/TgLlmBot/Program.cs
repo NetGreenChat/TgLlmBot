@@ -5,7 +5,6 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
-using System.Threading.Channels;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
@@ -373,6 +372,7 @@ public partial class Program
                     return githubFactory.CreateAsync(CancellationToken.None).GetAwaiter().GetResult();
                 });
         }
+
         // MCP - Exa (опциональный: отключается через Mcp:Exa:Enabled, тогда API-ключ не требуется)
         if (config.Mcp.Exa is { } exa)
         {
@@ -386,6 +386,7 @@ public partial class Program
                     return exaFactory.CreateAsync(CancellationToken.None).GetAwaiter().GetResult();
                 });
         }
+
         // OpenRouter stats
         builder.Services.AddSingleton(new DefaultOpenRouterKeyUsageProviderOptions(config.Llm.ApiKey));
         builder.Services.AddHttpClient<IOpenRouterKeyUsageProvider, DefaultOpenRouterKeyUsageProvider>();

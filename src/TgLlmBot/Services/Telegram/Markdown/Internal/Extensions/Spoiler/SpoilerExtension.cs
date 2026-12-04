@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Markdig;
 using Markdig.Parsers.Inlines;
 using Markdig.Renderers;

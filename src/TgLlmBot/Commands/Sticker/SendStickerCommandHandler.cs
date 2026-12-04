@@ -29,35 +29,37 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        var userPrompt = $"{command.Message.Text?.Trim()?.ToLowerInvariant()}";
+        var userPrompt = $"{command.Message.Text?.Trim().ToLowerInvariant()}";
         if (string.IsNullOrWhiteSpace(userPrompt))
+        {
             return;
+        }
 
         var sticker = FromUserPrompt(userPrompt);
         if (sticker == null)
         {
             await _bot.SendMessage(
-            command.Message.Chat,
-            $"Стикер отсутствует. Доступные стикеры: {AvailableStickers}",
-            replyParameters: new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
+                command.Message.Chat,
+                $"Стикер отсутствует. Доступные стикеры: {AvailableStickers}",
+                replyParameters: new()
+                {
+                    MessageId = command.Message.MessageId
+                },
+                cancellationToken: cancellationToken);
 
             return;
         }
 
         var response = await _bot.SendPhoto(
-                    command.Message.Chat,
-                    sticker,
-                    "",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
+            command.Message.Chat,
+            sticker,
+            "",
+            ParseMode.MarkdownV2,
+            new()
+            {
+                MessageId = command.Message.MessageId
+            },
+            cancellationToken: cancellationToken);
 
         await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
     }
