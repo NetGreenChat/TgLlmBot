@@ -30,10 +30,8 @@ namespace TgLlmBot.Services.Media;
 ///         один кадр в истории всё равно лучше, чем "разглядеть не удалось".
 ///     </para>
 ///     <para>
-///         Своего потолка на размер файла здесь нет: хватает того, что Bot API отдаёт не больше 20 МБ.
-///         Замер на 18,5-мегабайтном видео - около 220 МБ пиковой памяти (сам файл, base64 в UTF-16,
-///         тело запроса, буфер HTTP), и столько запросов в полёте, сколько чатов обрабатывается
-///         одновременно. Если разрешённых чатов станет заметно больше пары, потолок придётся вернуть.
+///         Файл больше 20 МБ Bot API не отдаёт, поэтому такой по размеру из метаданных
+///         (<see cref="DbChatMessageMedia.FileSize" />) не запрашивается вовсе - сразу берётся превью.
 ///     </para>
 /// </remarks>
 public partial class DefaultMediaPreparer : IMediaPreparer
@@ -61,56 +59,88 @@ public partial class DefaultMediaPreparer : IMediaPreparer
 
     public async Task<Result<PreparedMedia>> PrepareAsync(DbChatMessageMedia media, CancellationToken cancellationToken)
     {
+        var prepared = await PrepareAsync(media, MediaPreparationSource.FileOrThumbnail, cancellationToken);
+        return prepared.IsFailed
+            ? Result<PreparedMedia>.Fail()
+            : Result<PreparedMedia>.Success(prepared.Value);
+    }
+
+    public async Task<MediaOperationResult<PreparedMedia>> PrepareAsync(
+        DbChatMessageMedia media,
+        MediaPreparationSource source,
+        CancellationToken cancellationToken)
+    {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(media);
 
         // По виду вложения в чате понятно, чем оно станет для модели: если капабилити этого
         // не покрывают, ни основной файл, ни статическое превью качать незачем - модель
         // такое не смотрит, и показывать ей один кадр видео вместо движения незачем
-        var mainFileSupported = _capabilities.Supports(media.Kind, media.IsAnimated);
-        if (!mainFileSupported)
+        if (!_capabilities.Supports(media.Kind, media.IsAnimated))
         {
             Log.CapabilityNotCovered(_logger, media.FileUniqueId, media.Kind);
-            return Result<PreparedMedia>.Fail();
+            return MediaOperationResult<PreparedMedia>.PermanentFailure();
         }
 
-        if (!string.IsNullOrEmpty(media.DownloadFileId))
+        var mainFileFailedTransiently = false;
+        if (source is MediaPreparationSource.FileOrThumbnail && !string.IsNullOrEmpty(media.DownloadFileId))
         {
-            var prepared = await PrepareFromFileAsync(media, media.DownloadFileId, cancellationToken);
-            if (!prepared.IsFailed && _capabilities.Supports(prepared.Value.Kind))
+            if (media.FileSize is { } fileSize && fileSize > TelegramFileLimits.MaxDownloadBytes)
             {
-                return prepared;
+                // Bot API такой файл не отдаст: и getFile звать незачем, сразу берём превью
+                Log.MainFileTooLarge(_logger, media.FileUniqueId, media.Kind, fileSize, TelegramFileLimits.MaxDownloadBytes);
             }
+            else
+            {
+                var prepared = await PrepareFromFileAsync(media, media.DownloadFileId, cancellationToken);
+                if (!prepared.IsFailed && _capabilities.Supports(prepared.Value.Kind))
+                {
+                    return prepared;
+                }
 
-            // Не поехало: файл не скачался, формат не опознался или оказался тем, чего модель
-            // не видит (по виду из чата не угадать, например, GIF внутри гифки) - остаётся превью
-            Log.MainFileNotShowable(_logger, media.FileUniqueId, media.Kind);
+                // Не поехало: файл не скачался, формат не опознался или оказался тем, чего модель
+                // не видит (по виду из чата не угадать, например, GIF внутри гифки) - остаётся превью
+                mainFileFailedTransiently = prepared.IsTransientFailure;
+                Log.MainFileNotShowable(_logger, media.FileUniqueId, media.Kind);
+            }
         }
 
-        return await PrepareThumbnailAsync(media, cancellationToken);
+        var thumbnail = await PrepareThumbnailAsync(media, cancellationToken);
+        if (!thumbnail.IsFailed)
+        {
+            return thumbnail;
+        }
+
+        // Временный сбой хоть на одном из путей - повод попробовать позже ещё раз
+        return MediaOperationResult<PreparedMedia>.Failure(mainFileFailedTransiently || thumbnail.IsTransientFailure);
     }
 
-    private async Task<Result<PreparedMedia>> PrepareThumbnailAsync(DbChatMessageMedia media, CancellationToken cancellationToken)
+    private async Task<MediaOperationResult<PreparedMedia>> PrepareThumbnailAsync(DbChatMessageMedia media, CancellationToken cancellationToken)
     {
         var thumbnailFileId = media.ThumbnailFileId;
         if (string.IsNullOrEmpty(thumbnailFileId) || !_capabilities.Image)
         {
-            return Result<PreparedMedia>.Fail();
+            return MediaOperationResult<PreparedMedia>.PermanentFailure();
         }
 
         var thumbnail = await _downloader.DownloadAsync(thumbnailFileId, cancellationToken);
-        if (thumbnail.IsFailed || !MediaFormatDetector.IsImage(thumbnail.Value.Format))
+        if (thumbnail.IsFailed)
         {
-            return Result<PreparedMedia>.Fail();
+            return MediaOperationResult<PreparedMedia>.Failure(thumbnail.IsTransientFailure);
+        }
+
+        if (!MediaFormatDetector.IsImage(thumbnail.Value.Format))
+        {
+            return MediaOperationResult<PreparedMedia>.PermanentFailure();
         }
 
         Log.ThumbnailUsed(_logger, media.FileUniqueId, media.Kind);
-        return Result<PreparedMedia>.Success(PreparedMedia.ThumbnailImage(
+        return MediaOperationResult<PreparedMedia>.Success(PreparedMedia.ThumbnailImage(
             thumbnail.Value.Content,
             thumbnail.Value.MediaType));
     }
 
-    private async Task<Result<PreparedMedia>> PrepareFromFileAsync(
+    private async Task<MediaOperationResult<PreparedMedia>> PrepareFromFileAsync(
         DbChatMessageMedia media,
         string downloadFileId,
         CancellationToken cancellationToken)
@@ -118,7 +148,7 @@ public partial class DefaultMediaPreparer : IMediaPreparer
         var downloaded = await _downloader.DownloadAsync(downloadFileId, cancellationToken);
         if (downloaded.IsFailed)
         {
-            return Result<PreparedMedia>.Fail();
+            return MediaOperationResult<PreparedMedia>.Failure(downloaded.IsTransientFailure);
         }
 
         var content = downloaded.Value.Content;
@@ -129,10 +159,10 @@ public partial class DefaultMediaPreparer : IMediaPreparer
             var rendered = await _renderer.RenderAsync(content, cancellationToken);
             if (rendered.IsFailed)
             {
-                return Result<PreparedMedia>.Fail();
+                return MediaOperationResult<PreparedMedia>.Failure(rendered.IsTransientFailure);
             }
 
-            return Result<PreparedMedia>.Success(PreparedMedia.RenderedVideo(rendered.Value));
+            return MediaOperationResult<PreparedMedia>.Success(PreparedMedia.RenderedVideo(rendered.Value));
         }
 
         // Настоящий GIF среди движущихся вложений тоже отдаём как видео: media type в data-url
@@ -140,16 +170,16 @@ public partial class DefaultMediaPreparer : IMediaPreparer
         // Как картинку такое отправлять жалко: модель увидела бы только первый кадр.
         if (MediaFormatDetector.IsVideo(format) || (format is MediaFormat.Gif && media.IsAnimated))
         {
-            return Result<PreparedMedia>.Success(PreparedMedia.VideoFile(content, downloaded.Value.MediaType));
+            return MediaOperationResult<PreparedMedia>.Success(PreparedMedia.VideoFile(content, downloaded.Value.MediaType));
         }
 
         if (MediaFormatDetector.IsImage(format))
         {
-            return Result<PreparedMedia>.Success(PreparedMedia.Image(content, downloaded.Value.MediaType));
+            return MediaOperationResult<PreparedMedia>.Success(PreparedMedia.Image(content, downloaded.Value.MediaType));
         }
 
         Log.FormatNotShowable(_logger, media.FileUniqueId, format);
-        return Result<PreparedMedia>.Fail();
+        return MediaOperationResult<PreparedMedia>.PermanentFailure();
     }
 
     private static partial class Log
@@ -162,6 +192,9 @@ public partial class DefaultMediaPreparer : IMediaPreparer
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Main file of {Kind} {FileUniqueId} gave nothing showable, trying its thumbnail")]
         public static partial void MainFileNotShowable(ILogger logger, string fileUniqueId, DbMediaKind kind);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Main file of {Kind} {FileUniqueId} has {FileSize} bytes, more than Bot API serves ({MaxFileSize}), trying its thumbnail")]
+        public static partial void MainFileTooLarge(ILogger logger, string fileUniqueId, DbMediaKind kind, long fileSize, int maxFileSize);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Nothing to show the model for file {FileUniqueId} of {Format}")]
         public static partial void FormatNotShowable(ILogger logger, string fileUniqueId, MediaFormat format);
