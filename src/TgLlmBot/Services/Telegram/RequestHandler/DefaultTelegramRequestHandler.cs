@@ -19,60 +19,52 @@ public sealed partial class DefaultTelegramRequestHandler : ITelegramRequestHand
     private readonly ITelegramKickedUsersStorage _kickedUsersStorage;
     private readonly ILogger<DefaultTelegramRequestHandler> _logger;
     private readonly DefaultTelegramRequestHandlerOptions _options;
+    private readonly TimeProvider _timeProvider;
 
     public DefaultTelegramRequestHandler(
         DefaultTelegramRequestHandlerOptions options,
         ITelegramCommandDispatcher commandDispatcher,
         IHostApplicationLifetime applicationLifetime,
-        ILogger<DefaultTelegramRequestHandler> logger,
-        ITelegramKickedUsersStorage kickedUsersStorage)
+        ITelegramKickedUsersStorage kickedUsersStorage,
+        TimeProvider timeProvider,
+        ILogger<DefaultTelegramRequestHandler> logger)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(commandDispatcher);
         ArgumentNullException.ThrowIfNull(applicationLifetime);
-        ArgumentNullException.ThrowIfNull(logger);
         ArgumentNullException.ThrowIfNull(kickedUsersStorage);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
         _options = options;
         _commandDispatcher = commandDispatcher;
         _applicationLifetime = applicationLifetime;
-        _logger = logger;
         _kickedUsersStorage = kickedUsersStorage;
-    }
-
-    public async Task OnMessageAsync(Message message, UpdateType type)
-    {
-        ArgumentNullException.ThrowIfNull(message);
-        await OnMessageInternalAsync(message, type, _applicationLifetime.ApplicationStopping);
-    }
-
-    public async Task OnErrorAsync(Exception exception, HandleErrorSource source)
-    {
-        await OnErrorInternalAsync(exception, source, _applicationLifetime.ApplicationStopping);
-    }
-
-    public async Task OnUpdateAsync(Update update)
-    {
-        ArgumentNullException.ThrowIfNull(update);
-        await OnUpdateInternalAsync(update, _applicationLifetime.ApplicationStopping);
+        _timeProvider = timeProvider;
+        _logger = logger;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    private async Task OnMessageInternalAsync(Message message, UpdateType type, CancellationToken cancellationToken)
+    public async Task OnMessageAsync(Message message, UpdateType type)
     {
+        ArgumentNullException.ThrowIfNull(message);
+        var cancellationToken = _applicationLifetime.ApplicationStopping;
         if (cancellationToken.IsCancellationRequested)
         {
             return;
         }
 
-        var isMessageTooOld = message.Date < _options.SkipMessagesOlderThan;
-        var isNewMessage = type == UpdateType.Message;
-        var isChatAllowed = _options.AllowedChatIds.Contains(message.Chat.Id);
+        // Посты каналов и бизнес-сообщения бот не обрабатывает
+        if (type is not (UpdateType.Message or UpdateType.EditedMessage))
+        {
+            return;
+        }
 
-        if (!isChatAllowed)
+        var isMessageTooOld = message.Date < _options.SkipMessagesOlderThan;
+        if (!_options.AllowedChatIds.Contains(message.Chat.Id))
         {
             // Старые сообщения не логируем: после рестарта Telegram переотдаёт накопившийся бэклог,
             // и лог залило бы варнингами о давно случившихся попытках.
-            if (!isMessageTooOld && isNewMessage)
+            if (!isMessageTooOld && type is UpdateType.Message)
             {
                 LogUnauthorizedChatAccess(
                     _logger,
@@ -90,49 +82,93 @@ public sealed partial class DefaultTelegramRequestHandler : ITelegramRequestHand
             return;
         }
 
-        if (isMessageTooOld || !isNewMessage)
-        {
-            return;
-        }
-
+        // В историю ложится всё. Отвечать - только на свежие новые сообщения: правку бот только
+        // запоминает (иначе каждая правка запускала бы команду или запрос к LLM заново), а то, что
+        // пришло, пока бот не работал, - запоминает, но не отвечает на давно отзвучавшее
+        var mode = type is UpdateType.Message && !isMessageTooOld
+            ? MessageDispatchMode.Respond
+            : MessageDispatchMode.HistoryOnly;
         try
         {
-            await _commandDispatcher.HandleMessageAsync(message, type, cancellationToken);
+            await _commandDispatcher.HandleMessageAsync(message, type, mode, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // остановка приложения
         }
         catch (Exception ex)
         {
-            LogMessageHandlingException(_logger, ex);
+            LogMessageHandlingException(_logger, message.Chat.Id, message.MessageId, ex);
         }
     }
 
-    private Task OnErrorInternalAsync(Exception exception, HandleErrorSource source, CancellationToken cancellationToken)
+    public async Task OnErrorAsync(Exception exception, HandleErrorSource source)
     {
-        if (!cancellationToken.IsCancellationRequested)
+        var cancellationToken = _applicationLifetime.ApplicationStopping;
+        switch (source)
         {
-            LogErrorHandling(_logger, source, exception);
-        }
+            case HandleErrorSource.PollingError:
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    LogPollingError(_logger, _options.PollingErrorDelay, exception);
+                }
 
-        return Task.CompletedTask;
+                // Паузу между неудачными getUpdates Telegram.Bot оставляет обработчику ошибок: без неё
+                // цикл приёма крутится вхолостую. Отмена при остановке приложения выходит наружу -
+                // на ней Telegram.Bot и завершает цикл приёма
+                await Task.Delay(_options.PollingErrorDelay, _timeProvider, cancellationToken);
+                break;
+            case HandleErrorSource.FatalError:
+                // Цикл приёма Telegram.Bot после такой ошибки уже не продолжается
+                LogFatalReceivingError(_logger, exception);
+                break;
+            default:
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    LogUpdateHandlingError(_logger, source, exception);
+                }
+
+                break;
+        }
     }
 
-    private async Task OnUpdateInternalAsync(Update update, CancellationToken cancellationToken)
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    public async Task OnUpdateAsync(Update update)
     {
-        if (update.Type != UpdateType.ChatMember)
+        ArgumentNullException.ThrowIfNull(update);
+        var cancellationToken = _applicationLifetime.ApplicationStopping;
+        if (cancellationToken.IsCancellationRequested || update.Type is not UpdateType.ChatMember || update.ChatMember is not { } chatMemberUpdate)
         {
             return;
         }
 
-        var chatMemberUpdate = update.ChatMember!;
         var chatId = chatMemberUpdate.Chat.Id;
-        var userId = chatMemberUpdate.NewChatMember.User.Id;
-
-        if (chatMemberUpdate.NewChatMember.Status == ChatMemberStatus.Kicked)
+        if (!_options.AllowedChatIds.Contains(chatId))
         {
-            await _kickedUsersStorage.StoreKickedUserAsync(chatId, userId, cancellationToken);
+            LogChatMemberUpdateFromUnauthorizedChat(_logger, chatId);
+            return;
         }
-        else if (chatMemberUpdate.OldChatMember.Status == ChatMemberStatus.Kicked && chatMemberUpdate.NewChatMember.Status != ChatMemberStatus.Kicked)
+
+        var userId = chatMemberUpdate.NewChatMember.User.Id;
+        try
         {
-            await _kickedUsersStorage.RemoveKickedUserAsync(chatId, userId, cancellationToken);
+            if (chatMemberUpdate.NewChatMember.Status is ChatMemberStatus.Kicked)
+            {
+                await _kickedUsersStorage.StoreKickedUserAsync(chatId, userId, cancellationToken);
+            }
+            else if (chatMemberUpdate.OldChatMember.Status is ChatMemberStatus.Kicked)
+            {
+                await _kickedUsersStorage.RemoveKickedUserAsync(chatId, userId, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // остановка приложения
+        }
+        catch (Exception ex)
+        {
+            // Исключение не должно выйти наружу: из обработчика апдейта оно останавливает цикл приёма
+            LogChatMemberUpdateHandlingException(_logger, chatId, userId, ex);
         }
     }
 
@@ -152,9 +188,21 @@ public sealed partial class DefaultTelegramRequestHandler : ITelegramRequestHand
         string? fromLastName,
         int messageId);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Telegram error handling. Error source: {ErrorSource}")]
-    private static partial void LogErrorHandling(ILogger logger, HandleErrorSource errorSource, Exception exception);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Telegram polling failed, next attempt in {Delay}")]
+    private static partial void LogPollingError(ILogger logger, TimeSpan delay, Exception exception);
 
-    [LoggerMessage(Level = LogLevel.Error, Message = "Got exception during message handling")]
-    private static partial void LogMessageHandlingException(ILogger logger, Exception exception);
+    [LoggerMessage(Level = LogLevel.Critical, Message = "Telegram updates receiving stopped after a fatal error")]
+    private static partial void LogFatalReceivingError(ILogger logger, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Telegram error handling. Error source: {ErrorSource}")]
+    private static partial void LogUpdateHandlingError(ILogger logger, HandleErrorSource errorSource, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Got exception during handling of message {MessageId} in chat {ChatId}")]
+    private static partial void LogMessageHandlingException(ILogger logger, long chatId, int messageId, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Skipped chat member update: chat {ChatId} is not in the allow list")]
+    private static partial void LogChatMemberUpdateFromUnauthorizedChat(ILogger logger, long chatId);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Got exception during handling of chat member update for user {UserId} in chat {ChatId}")]
+    private static partial void LogChatMemberUpdateHandlingException(ILogger logger, long chatId, long userId, Exception exception);
 }

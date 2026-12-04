@@ -2,28 +2,24 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
 
 namespace TgLlmBot.Commands.ResetPersonalSystemPrompt;
 
 public class ResetPersonalSystemPromptCommandHandler : AbstractCommandHandler<ResetPersonalSystemPromptCommand>
 {
-    private readonly TelegramBotClient _bot;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly ITelegramCommandResponder _responder;
     private readonly ISystemPromptService _systemPrompt;
 
-    public ResetPersonalSystemPromptCommandHandler(TelegramBotClient bot, ISystemPromptService systemPrompt, ITelegramMessageStorage storage)
+    public ResetPersonalSystemPromptCommandHandler(ISystemPromptService systemPrompt, ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(storage);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(responder);
         _systemPrompt = systemPrompt;
-        _storage = storage;
+        _responder = responder;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -33,30 +29,22 @@ public class ResetPersonalSystemPromptCommandHandler : AbstractCommandHandler<Re
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            await _systemPrompt.ResetUserChatPromptAsync(command.Message.Chat.Id, command.Message.From!.Id, cancellationToken);
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                "👌 Теперь для общения с тобой использую стандартный системный промпт",
-                ParseMode.MarkdownV2,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            if (command.Message.From is not { } from)
+            {
+                await _responder.ReplyAsync(command.Message, "❌ Не удалось сбросить персональный системный промпт", ParseMode.None, cancellationToken);
+                return;
+            }
+
+            await _systemPrompt.ResetUserChatPromptAsync(command.Message.Chat.Id, from.Id, cancellationToken);
+            await _responder.ReplyAsync(command.Message, "👌 Теперь для общения с тобой использую стандартный системный промпт", ParseMode.None, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                ex.Message,
-                ParseMode.None,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
         }
     }
 }

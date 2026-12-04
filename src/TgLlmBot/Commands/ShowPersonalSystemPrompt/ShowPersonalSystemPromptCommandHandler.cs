@@ -1,83 +1,58 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
-using TgLlmBot.Services.Telegram.Markdown;
 
 namespace TgLlmBot.Commands.ShowPersonalSystemPrompt;
 
 public class ShowPersonalSystemPromptCommandHandler : AbstractCommandHandler<ShowPersonalSystemPromptCommand>
 {
-    private readonly TelegramBotClient _bot;
-    private readonly ITelegramMarkdownConverter _markdownConverter;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly ITelegramCommandResponder _responder;
     private readonly ISystemPromptService _systemPrompt;
 
-    public ShowPersonalSystemPromptCommandHandler(
-        TelegramBotClient bot,
-        ITelegramMessageStorage storage,
-        ISystemPromptService systemPrompt,
-        ITelegramMarkdownConverter markdownConverter)
+    public ShowPersonalSystemPromptCommandHandler(ISystemPromptService systemPrompt, ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
-        ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(markdownConverter);
-        _bot = bot;
-        _storage = storage;
+        ArgumentNullException.ThrowIfNull(responder);
         _systemPrompt = systemPrompt;
-        _markdownConverter = markdownConverter;
+        _responder = responder;
     }
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public override async Task HandleAsync(ShowPersonalSystemPromptCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
         cancellationToken.ThrowIfCancellationRequested();
-        if (command.Message.From is null)
+        if (command.Message.From is not { } from)
         {
             return;
         }
 
-        var chatPrompt = await _systemPrompt.GetUserChatPromptAsync(
-            command.Message.Chat.Id,
-            command.Message.From.Id,
-            cancellationToken);
-        if (chatPrompt.IsFailed)
+        try
         {
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                "🤷 Персональный системный промпт не задан",
-                ParseMode.MarkdownV2,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            var personalPrompt = await _systemPrompt.GetUserChatPromptAsync(command.Message.Chat.Id, from.Id, cancellationToken);
+            if (personalPrompt.IsFailed)
+            {
+                await _responder.ReplyAsync(command.Message, "🤷 Персональный системный промпт не задан", ParseMode.None, cancellationToken);
+                return;
+            }
+
+            await _responder.ReplyAsync(command.Message, "✅ Используется персональный системный промпт", ParseMode.None, cancellationToken);
+            // Промпт показываем как есть, простым текстом: это пользовательский текст, а не разметка,
+            // и конвертер Markdown мог бы его исказить или раздуть экранированием сверх лимита сообщения
+            await _responder.ReplyAsync(command.Message, personalPrompt.Value, ParseMode.None, cancellationToken);
         }
-        else
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            var okStatusMessage = await _bot.SendMessage(
-                command.Message.Chat,
-                "✅ Используется персональный системный промпт",
-                ParseMode.MarkdownV2,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            var customPrompt = _markdownConverter.ConvertToSolidTelegramMarkdown(chatPrompt.Value);
-            var promptMessage = await _bot.SendMessage(
-                command.Message.Chat,
-                customPrompt,
-                ParseMode.MarkdownV2,
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(okStatusMessage, command.Self, cancellationToken);
-            await _storage.StoreMessageAsync(promptMessage, command.Self, cancellationToken);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
         }
     }
 }

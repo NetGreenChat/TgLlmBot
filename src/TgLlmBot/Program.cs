@@ -33,6 +33,8 @@ using TgLlmBot.Commands.SetChatLimit;
 using TgLlmBot.Commands.SetChatSystemPrompt;
 using TgLlmBot.Commands.SetLimit;
 using TgLlmBot.Commands.SetPersonalSystemPrompt;
+using TgLlmBot.Commands.Shared.Admins;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Commands.ShowChatSystemPrompt;
 using TgLlmBot.Commands.ShowPersonalSystemPrompt;
 using TgLlmBot.Commands.Sticker;
@@ -100,15 +102,22 @@ public partial class Program
                 var logger = hostLoggerFactory.CreateLogger<Program>();
                 LogApplicationStarting(logger);
                 var botClient = host.Services.GetRequiredService<TelegramBotClient>();
-                var requestHandler = host.Services.GetRequiredService<ITelegramRequestHandler>();
                 LogGettingSelfInformation(logger);
                 var self = await botClient.GetMe(CancellationToken.None);
                 selfInfo.SetSelf(self);
                 LogGotSelfInformationSuccessful(logger);
-                botClient.OnMessage += requestHandler.OnMessageAsync;
-                botClient.OnError += requestHandler.OnErrorAsync;
-                botClient.OnUpdate += requestHandler.OnUpdateAsync;
-                await host.RunAsync(CancellationToken.None);
+                // Приём апдейтов включается, когда фоновые воркеры уже запущены, и выключается
+                // первым делом при остановке: очереди при этом не дочитываются
+                using (var updatesReceiver = new TelegramUpdatesReceiver(
+                           botClient,
+                           host.Services.GetRequiredService<ITelegramRequestHandler>(),
+                           host.Services.GetRequiredService<IHostApplicationLifetime>(),
+                           hostLoggerFactory.CreateLogger<TelegramUpdatesReceiver>()))
+                {
+                    await host.StartAsync(CancellationToken.None);
+                    updatesReceiver.Start();
+                    await host.WaitForShutdownAsync(CancellationToken.None);
+                }
             }
         }
         catch (Exception ex)
@@ -171,32 +180,46 @@ public partial class Program
             options.UseUtcTimestamp = true;
             options.TimestampFormat = "[yyyy-MM-dd HH:mm:ss] ";
         });
-        builder.Configuration.AddUserSecrets(typeof(Program).Assembly, true);
+        // User secrets не должны перебивать переменные окружения и командную строку. В Development
+        // их уже подключил CreateApplicationBuilder - сразу за appsettings, раньше env и CLI;
+        // в остальных окружениях подключаем на то же место, а не в конец цепочки
+        if (!builder.Environment.IsDevelopment())
+        {
+            builder.Configuration.AddUserSecretsBeforeEnvironment(typeof(Program).Assembly);
+        }
 
         var config = builder.Configuration
             .GetTypedConfigurationFromOptions<ApplicationOptions, ApplicationConfiguration>(static x =>
                 ApplicationConfiguration.Convert(x));
         // Time provider
         builder.Services.AddSingleton<TimeProvider>(_ => TimeProvider.System);
-        // Telegram client
+        // Telegram client: один экземпляр и под своим типом (на нём события приёма апдейтов),
+        // и под интерфейсом - через него ходят обработчики команд
         builder.Services.AddSingleton(new TelegramBotClient(config.Telegram.BotToken));
+        builder.Services.AddSingleton<ITelegramBotClient>(static resolver => resolver.GetRequiredService<TelegramBotClient>());
         // Telegram markdown
         builder.Services.AddSingleton<ITelegramMarkdownConverter, DefaultTelegramMarkdownConverter>();
         // Telegram bot self-info (to allow the bot to know about itself)
         builder.Services.AddSingleton<ITelegramSelfInformation>(selfInfo);
-        // Request handling
-        builder.Services.AddSingleton(resolver =>
-        {
-            var timeProvider = resolver.GetRequiredService<TimeProvider>();
-            var currentTime = DateTimeOffset.FromUnixTimeSeconds(timeProvider.GetUtcNow().ToUnixTimeSeconds());
-            return new DefaultTelegramRequestHandlerOptions(currentTime, config.Telegram.AllowedChatIds);
-        });
+        // Request handling: всё, что отправлено до запуска процесса, пришло, пока бот не работал, -
+        // такое сохраняется в историю, но без ответа. Момент фиксируется здесь, а не при первом
+        // резолве: иначе сообщения, пришедшие за время миграций и подключения MCP, считались бы бэклогом.
+        // Telegram отдаёт дату с точностью до секунды
+        var startedAt = DateTimeOffset.FromUnixTimeSeconds(TimeProvider.System.GetUtcNow().ToUnixTimeSeconds());
+        // После неудачного getUpdates - пауза (по умолчанию 2 с), чтобы цикл приёма не крутился вхолостую
+        builder.Services.AddSingleton(new DefaultTelegramRequestHandlerOptions(
+            startedAt,
+            config.Telegram.AllowedChatIds,
+            DefaultTelegramRequestHandlerOptions.DefaultPollingErrorDelay));
         builder.Services.AddSingleton<ITelegramRequestHandler, DefaultTelegramRequestHandler>();
         // Command dispatch
         builder.Services.AddSingleton(new DefaultTelegramCommandDispatcherOptions(config.Telegram.BotName));
         builder.Services.AddSingleton<ITelegramCommandDispatcher, DefaultTelegramCommandDispatcher>();
+        // Command handlers: общие для всех ответ с сохранением в историю и проверка администратора
+        builder.Services.AddSingleton<ITelegramCommandResponder, DefaultTelegramCommandResponder>();
+        builder.Services.AddSingleton<IChatAdminVerifier, DefaultChatAdminVerifier>();
         // Command handlers
-        builder.Services.AddSingleton(new DisplayHelpCommandHandlerOptions(config.Telegram.BotName));
+        builder.Services.AddSingleton(new DisplayHelpCommandHandlerOptions(config.Telegram.BotName, config.Llm.IsPaid));
         builder.Services.AddSingleton<DisplayHelpCommandHandler>();
         builder.Services.AddSingleton<ChatWithLlmCommandHandler>();
         builder.Services.AddSingleton(new ModelCommandHandlerOptions(
@@ -208,7 +231,6 @@ public partial class Program
         builder.Services.AddSingleton<ModelCommandHandler>();
         builder.Services.AddSingleton<PingCommandHandler>();
         builder.Services.AddSingleton<RepoCommandHandler>();
-        builder.Services.AddSingleton<UsageCommandHandler>();
         builder.Services.AddSingleton<ResetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<SetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<ResetPersonalSystemPromptCommandHandler>();
@@ -384,9 +406,19 @@ public partial class Program
                 });
         }
 
-        // OpenRouter stats
-        builder.Services.AddSingleton(new DefaultOpenRouterKeyUsageProviderOptions(config.Llm.ApiKey));
-        builder.Services.AddHttpClient<IOpenRouterKeyUsageProvider, DefaultOpenRouterKeyUsageProvider>();
+        // Статистика ключа LLM (!usage) - только у платной LLM. Запрашивается у того же хоста, что и
+        // сама LLM, и без редиректов: ключ не должен уходить никуда, кроме сервера, которому он выдан
+        if (config.Llm.IsPaid)
+        {
+            builder.Services.AddSingleton(new DefaultOpenRouterKeyUsageProviderOptions(config.Llm.Endpoint, config.Llm.ApiKey));
+            builder.Services.AddHttpClient(DefaultOpenRouterKeyUsageProvider.HttpClientName)
+                .ConfigurePrimaryHttpMessageHandler(static () => new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false
+                });
+            builder.Services.AddSingleton<IOpenRouterKeyUsageProvider, DefaultOpenRouterKeyUsageProvider>();
+            builder.Services.AddSingleton<UsageCommandHandler>();
+        }
         // Separate typing status queue per allowed chat, so a slow cancellation in one chat
         // never holds up the others
         builder.Services.AddSingleton(new DefaultTypingStatusQueuesOptions(config.Telegram.AllowedChatIds));

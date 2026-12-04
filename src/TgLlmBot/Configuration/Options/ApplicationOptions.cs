@@ -19,6 +19,8 @@ public class ApplicationOptions
     [Required]
     public DataAccessOptions DataAccess { get; set; } = default!;
 
-    [Required]
-    public McpOptions Mcp { get; set; } = default!;
+    /// <summary>
+    ///     MCP-серверы с инструментами для LLM. Необязательны: без секции бот работает без инструментов.
+    /// </summary>
+    public McpOptions? Mcp { get; set; }
 }

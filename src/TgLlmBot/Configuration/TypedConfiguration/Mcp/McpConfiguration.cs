@@ -1,4 +1,3 @@
-using System;
 using TgLlmBot.Configuration.Options.Mcp;
 
 namespace TgLlmBot.Configuration.TypedConfiguration.Mcp;
@@ -17,9 +16,16 @@ public class McpConfiguration
 
     public McpExaConfiguration? Exa { get; }
 
-    public static McpConfiguration Convert(McpOptions options)
+    /// <summary>
+    ///     Без секции <c>Mcp</c> MCP-серверов нет вовсе - бот работает без инструментов.
+    /// </summary>
+    public static McpConfiguration Convert(McpOptions? options)
     {
-        ArgumentNullException.ThrowIfNull(options);
+        if (options is null)
+        {
+            return new(null, null);
+        }
+
         var github = McpGithubConfiguration.Convert(options.Github);
         var exa = McpExaConfiguration.Convert(options.Exa);
         return new(github, exa);

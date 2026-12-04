@@ -1,32 +1,28 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
+using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 
 namespace TgLlmBot.Commands.Repo;
 
 public class RepoCommandHandler : AbstractCommandHandler<RepoCommand>
 {
-    private readonly TelegramBotClient _bot;
+    private const string RepositoryUrl = "https://github.com/NetGreenChat/TgLlmBot";
 
-    public RepoCommandHandler(TelegramBotClient bot)
+    private readonly ITelegramCommandResponder _responder;
+
+    public RepoCommandHandler(ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(responder);
+        _responder = responder;
     }
 
     public override async Task HandleAsync(RepoCommand command, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(command);
-        await _bot.SendMessage(
-            command.Message.Chat,
-            "https://github.com/NetGreenChat/TgLlmBot",
-            replyParameters: new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        await _responder.ReplyAsync(command.Message, RepositoryUrl, ParseMode.None, cancellationToken);
     }
 }

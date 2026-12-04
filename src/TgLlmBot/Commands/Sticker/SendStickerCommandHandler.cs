@@ -1,81 +1,76 @@
 using System;
-using System.IO;
+using System.Collections.Frozen;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.Resources;
 
 namespace TgLlmBot.Commands.Sticker;
 
 public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerCommand>
 {
-    private readonly TelegramBotClient _bot;
-
-    private readonly ITelegramMessageStorage _storage;
-
-    private const string AvailableStickers = "alz; hands";
-
-    public SendStickerCommandHandler(ITelegramMessageStorage storage, TelegramBotClient bot)
+    /// <summary>
+    ///     Доступные стикеры: название - картинка. Название сравнивается с аргументом команды
+    ///     целиком и без учёта регистра: по подстроке <c>!sticker balzac</c> находил <c>alz</c>.
+    /// </summary>
+    private static readonly FrozenDictionary<string, StickerImage> Stickers = new Dictionary<string, StickerImage>(StringComparer.OrdinalIgnoreCase)
     {
-        _storage = storage;
-        _bot = bot;
+        ["alz"] = new(EmbeddedResources.AlzJpg, "alz.jpg"),
+        ["hands"] = new(EmbeddedResources.HandsJpg, "hands.jpg")
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ITelegramCommandResponder _responder;
+
+    public SendStickerCommandHandler(ITelegramCommandResponder responder)
+    {
+        ArgumentNullException.ThrowIfNull(responder);
+        _responder = responder;
+    }
+
+    /// <summary>
+    ///     Названия доступных стикеров по алфавиту.
+    /// </summary>
+    public static IReadOnlyList<string> StickerNames { get; } = Stickers.Keys.Order(StringComparer.Ordinal).ToArray();
+
+    /// <summary>
+    ///     Названия доступных стикеров через запятую.
+    /// </summary>
+    public static string AvailableStickerNames { get; } = string.Join(", ", StickerNames);
+
+    /// <summary>
+    ///     Есть ли стикер с таким названием: целиком, без учёта регистра и пробелов по краям.
+    /// </summary>
+    public static bool IsKnownSticker(string? name)
+    {
+        return !string.IsNullOrWhiteSpace(name) && Stickers.ContainsKey(name.Trim());
     }
 
     public override async Task HandleAsync(SendStickerCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-
-        var userPrompt = $"{command.Message.Text?.Trim().ToLowerInvariant()}";
-        if (string.IsNullOrWhiteSpace(userPrompt))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!Stickers.TryGetValue(command.Arguments.Trim(), out var sticker))
         {
+            await _responder.ReplyAsync(
+                command.Message,
+                $"Стикер отсутствует. Доступные стикеры: {AvailableStickerNames}",
+                ParseMode.None,
+                cancellationToken);
             return;
         }
 
-        var sticker = FromUserPrompt(userPrompt);
-        if (sticker == null)
-        {
-            await _bot.SendMessage(
-                command.Message.Chat,
-                $"Стикер отсутствует. Доступные стикеры: {AvailableStickers}",
-                replyParameters: new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-
-            return;
-        }
-
-        var response = await _bot.SendPhoto(
-            command.Message.Chat,
-            sticker,
-            "",
-            ParseMode.MarkdownV2,
-            new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
-
-        await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+        await _responder.ReplyWithPhotoAsync(
+            command.Message,
+            sticker.Content,
+            sticker.FileName,
+            null,
+            ParseMode.None,
+            cancellationToken);
     }
 
-    private static InputFileStream? FromUserPrompt(string prompt)
-    {
-        if (prompt.Contains("alz", StringComparison.Ordinal))
-        {
-            return new InputFileStream(new MemoryStream(EmbeddedResources.AlzJpg), "alz.jpg");
-        }
-
-        if (prompt.Contains("hands", StringComparison.Ordinal))
-        {
-            return new InputFileStream(new MemoryStream(EmbeddedResources.HandsJpg), "hands.jpg");
-        }
-
-        return null;
-    }
+    private sealed record StickerImage(byte[] Content, string FileName);
 }
