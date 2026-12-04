@@ -153,9 +153,10 @@ public static class ChatTranscriptBuilder
         var allMedia = entry.Media;
         var builder = new StringBuilder();
         builder.Append(ChatTranscriptFormat.FormatHeader(entry.MessageIds, entry.Date, author, allMedia.Length));
-        if (entry.Head.ReplyToMessageId is { } replyToMessageId)
+        var replyLine = RenderReplyLine(entry.Head, lookup, authors, botParticipant);
+        if (replyLine is not null)
         {
-            builder.AppendLine().Append(RenderReplyLine(replyToMessageId, lookup, authors, botParticipant));
+            builder.AppendLine().Append(replyLine);
         }
 
         for (var i = 0; i < allMedia.Length; i++)
@@ -177,29 +178,44 @@ public static class ChatTranscriptBuilder
         return builder.ToString();
     }
 
-    private static string RenderReplyLine(int targetMessageId, EntryLookup lookup, ChatAuthorDirectory authors, string? botParticipant)
+    /// <summary>
+    ///     Строка реплая сообщения истории или <see langword="null" />, если сообщение - не реплай.
+    /// </summary>
+    /// <remarks>
+    ///     Если автор ответил на выделенный фрагмент, в кавычках стоит этот фрагмент вместо начала
+    ///     сообщения - в истории тоже сокращённый, как и любая цитата в строке реплая.
+    /// </remarks>
+    private static string? RenderReplyLine(DbChatMessage message, EntryLookup lookup, ChatAuthorDirectory authors, string? botParticipant)
     {
+        var quote = ChatTranscriptFormat.Excerpt(message.ReplyToQuoteText);
+        var isQuote = quote.Length > 0;
+        if (message.ReplyToMessageId is not { } targetMessageId)
+        {
+            // Реплай на сообщение из другого чата приходит без него самого, только с цитатой
+            return isQuote ? ChatTranscriptFormat.FormatExternalReplyLine(quote) : null;
+        }
+
         var target = lookup.Find(targetMessageId);
         if (target is null)
         {
-            return ChatTranscriptFormat.FormatUnavailableReplyLine(targetMessageId);
+            return ChatTranscriptFormat.FormatUnavailableReplyLine(targetMessageId, quote);
         }
 
-        var excerpt = ChatTranscriptFormat.Excerpt(target.QuoteText);
+        var excerpt = isQuote ? quote : ChatTranscriptFormat.Excerpt(target.QuoteText);
         if (!target.IsBot)
         {
-            return ChatTranscriptFormat.FormatReplyLine(targetMessageId, authors.Describe(target.Head), excerpt);
+            return ChatTranscriptFormat.FormatReplyLine(targetMessageId, authors.Describe(target.Head), excerpt, isQuote);
         }
 
         if (botParticipant is not null)
         {
-            return ChatTranscriptFormat.FormatReplyLine(targetMessageId, botParticipant, excerpt);
+            return ChatTranscriptFormat.FormatReplyLine(targetMessageId, botParticipant, excerpt, isQuote);
         }
 
         var note = target.CustomPromptScope is DbCustomPromptScope.None
             ? null
             : ChatTranscriptFormat.FormatReplyCustomPromptNote(target.CustomPromptScope, authors.Resolve(target.CustomPromptUserId));
-        return ChatTranscriptFormat.FormatBotReplyLine(targetMessageId, excerpt, note);
+        return ChatTranscriptFormat.FormatBotReplyLine(targetMessageId, excerpt, note, isQuote);
     }
 
     /// <summary>

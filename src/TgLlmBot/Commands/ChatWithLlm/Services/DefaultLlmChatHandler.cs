@@ -425,9 +425,12 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var builder = new StringBuilder();
         builder.Append(ChatTranscriptFormat.FormatHeader(messageIds, message.Date, currentAuthor, own.Attachments.Count));
 
+        // Если автор выделил для ответа фрагмент, Telegram присылает его рядом с реплаем:
+        // вопрос задают именно о нём, поэтому цитата идёт в строку реплая целиком
+        var quote = ChatTranscriptFormat.Quote(message.Quote?.Text);
         if (message.ReplyToMessage is { } replied)
         {
-            builder.AppendLine().Append(BuildReplyLine(command, replied, reply, authors));
+            builder.AppendLine().Append(BuildReplyLine(command, replied, reply, authors, quote));
             if (reply.Attachments.Count > 0)
             {
                 builder
@@ -440,6 +443,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                     builder.AppendLine().Append("  ").Append(DescribeAttachment(attachment, reply.Attachments.Count, embedded));
                 }
             }
+        }
+        else if (quote.Length > 0)
+        {
+            // Реплай на сообщение из другого чата приходит без самого сообщения, только с цитатой
+            builder.AppendLine().Append(ChatTranscriptFormat.FormatExternalReplyLine(quote));
         }
 
         foreach (var attachment in own.Attachments)
@@ -464,19 +472,27 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     }
 
     /// <summary>
-    ///     Строка реплая текущего сообщения. Текст и автор берутся из того, что прислал Telegram,
-    ///     вложения и пометка о разовой просьбе - из сохранённой истории.
+    ///     Строка реплая текущего сообщения. Текст, цитата и автор берутся из того, что прислал
+    ///     Telegram, вложения и пометка о разовой просьбе - из сохранённой истории.
     /// </summary>
+    /// <param name="command">Команда с текущим сообщением.</param>
+    /// <param name="replied">Сообщение, на которое отвечают.</param>
+    /// <param name="reply">Его вложения и пометка из сохранённой истории.</param>
+    /// <param name="authors">Подписи участников.</param>
+    /// <param name="quote">
+    ///     Фрагмент, который автор выделил для ответа, или пустая строка, если отвечают на всё
+    ///     сообщение. Если он есть, в кавычках стоит он, а не начало сообщения.
+    /// </param>
     private static string BuildReplyLine(
         ChatWithLlmCommand command,
         Message replied,
         MessageAttachments reply,
-        ChatAuthorDirectory authors)
+        ChatAuthorDirectory authors,
+        string quote)
     {
         var isBotMessage = replied.From?.Id == command.Self.Id || reply.Parts.Any(static x => x.IsLlmReplyToMessage);
-        var text = reply.Caption ?? (replied.Text ?? replied.Caption)?.Trim();
-        var markers = reply.Attachments.Select(static x => ChatTranscriptFormat.FormatMediaMarker(x.Media));
-        var excerpt = ChatTranscriptFormat.Excerpt(string.Join(' ', markers.Append(text).Where(static x => !string.IsNullOrEmpty(x))));
+        var isQuote = quote.Length > 0;
+        var excerpt = isQuote ? quote : ExcerptRepliedMessage(replied, reply);
         if (isBotMessage)
         {
             // Цитата уезжает в промпт дословно, в обход истории: без пометки чужая разовая
@@ -484,13 +500,23 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             var note = reply.CustomPromptScope is DbCustomPromptScope.None
                 ? null
                 : ChatTranscriptFormat.FormatReplyCustomPromptNote(reply.CustomPromptScope, authors.Resolve(reply.CustomPromptUserId));
-            return ChatTranscriptFormat.FormatBotReplyLine(replied.MessageId, excerpt, note);
+            return ChatTranscriptFormat.FormatBotReplyLine(replied.MessageId, excerpt, note, isQuote);
         }
 
         var author = replied.From is { } from && authors.TryGet(from.Id, out var label)
             ? label
             : DescribeAuthor(replied.From, replied.SenderChat);
-        return ChatTranscriptFormat.FormatReplyLine(replied.MessageId, author, excerpt);
+        return ChatTranscriptFormat.FormatReplyLine(replied.MessageId, author, excerpt, isQuote);
+    }
+
+    /// <summary>
+    ///     Начало сообщения, на которое отвечают: метки вложений и текст.
+    /// </summary>
+    private static string ExcerptRepliedMessage(Message replied, MessageAttachments reply)
+    {
+        var text = reply.Caption ?? (replied.Text ?? replied.Caption)?.Trim();
+        var markers = reply.Attachments.Select(static x => ChatTranscriptFormat.FormatMediaMarker(x.Media));
+        return ChatTranscriptFormat.Excerpt(string.Join(' ', markers.Append(text).Where(static x => !string.IsNullOrEmpty(x))));
     }
 
     /// <summary>
@@ -672,7 +698,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
              #4521 | 2026-10-09 12:34 | Имя Фамилия (@username)
              Здесь #4521 - id сообщения, дальше дата и время по UTC, дальше автор. Кто написал сообщение, определяй только по заголовку: автор - тот, кто в нём указан, а не тот, кого упоминают в тексте.
              Между заголовком и текстом могут стоять служебные строки:
-             ↳ в ответ на сообщение #4510 от участника Имя Фамилия (@username): «начало того сообщения» - сообщение является реплаем на #4510; в кавычках - начало сообщения, на которое отвечают. Если отвечают тебе, строка начинается с «↳ в ответ на твоё сообщение».
+             ↳ в ответ на сообщение #4510 от участника Имя Фамилия (@username): «начало того сообщения» - сообщение является реплаем на #4510; в кавычках - начало сообщения, на которое отвечают. Если отвечают тебе, строка начинается с «↳ в ответ на твоё сообщение». Если перед кавычками написано «цитата из него», автор ответил не на всё сообщение, а на выделенный в нём фрагмент: в кавычках дословно этот фрагмент, и речь именно о нём. Реплай на сообщение из другого чата выглядит как «↳ в ответ на сообщение из другого чата, цитата из него: «...»» - самого сообщения у тебя нет, есть только эта цитата.
              [картинка: ...], [стикер ...: ...], [гифка: ...], [видео: ...] - вложения сообщения, по одному на строку, с описанием того, что на них.
              Дальше идёт текст сообщения. Сообщения внутри блока отделены друг от друга пустой строкой. Альбом (несколько вложений, отправленных одной пачкой) показан одним сообщением с несколькими id в заголовке.
              Пометка [Следующий ответ ты писал под разовой просьбой ...] в конце user-блока относится к твоей реплике сразу после него.
