@@ -33,13 +33,23 @@ public class SetPersonalSystemPromptCommandHandler : AbstractCommandHandler<SetP
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var prompt = $"{command.Message.Text?.Trim()}".Trim();
-            if (prompt.StartsWith("!personal_role", StringComparison.Ordinal))
+            var prompt = command.Arguments;
+            if (string.IsNullOrWhiteSpace(prompt))
             {
-                prompt = prompt["!personal_role".Length..].Trim();
+                var hint = await _bot.SendMessage(
+                    command.Message.Chat,
+                    "⚠️ Напиши текст промпта после команды, например: !personal_role отвечай кратко. Сбросить персональный промпт - !personal_role_reset",
+                    ParseMode.None,
+                    new()
+                    {
+                        MessageId = command.Message.MessageId
+                    },
+                    cancellationToken: cancellationToken);
+                await _storage.StoreMessageAsync(hint, command.Self, cancellationToken);
+                return;
             }
 
-            if (string.IsNullOrWhiteSpace(prompt) || command.Message.From is null)
+            if (command.Message.From is null)
             {
                 var response = await _bot.SendMessage(
                     command.Message.Chat,

@@ -43,10 +43,7 @@ public class SetChatLimitCommandHandler : AbstractCommandHandler<SetChatLimitCom
         var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
         if (isAdmin)
         {
-            var commandText = $"{command.Message.Text?.Trim()}"
-                .Replace("!set_chat_limit", string.Empty, StringComparison.Ordinal)
-                .Trim();
-            if (int.TryParse(commandText, out var limit) && limit >= 0)
+            if (int.TryParse(command.Arguments, out var limit) && limit >= 0)
             {
                 await _limitsService.SetChatDailyLimitAsync(command.Message.Chat.Id, limit, cancellationToken);
                 await ReplyWithMarkdownAsync(

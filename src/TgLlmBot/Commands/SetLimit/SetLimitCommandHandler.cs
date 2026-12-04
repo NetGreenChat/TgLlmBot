@@ -43,10 +43,7 @@ public class SetLimitCommandHandler : AbstractCommandHandler<SetLimitCommand>
         var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
         if (isAdmin)
         {
-            var commandText = $"{command.Message.Text?.Trim()}"
-                .Replace("!set_limit", string.Empty, StringComparison.Ordinal)
-                .Trim();
-            if (int.TryParse(commandText, out var limit) && limit >= 0)
+            if (int.TryParse(command.Arguments, out var limit) && limit >= 0)
             {
                 if (command.Message.ReplyToMessage?.From is not null)
                 {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -6,6 +7,8 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.CommandDispatcher.Addressing;
+using TgLlmBot.CommandDispatcher.Parsing;
 using TgLlmBot.Commands.ChatWithLlm;
 using TgLlmBot.Commands.DisplayHelp;
 using TgLlmBot.Commands.Model;
@@ -21,6 +24,7 @@ using TgLlmBot.Commands.ShowChatSystemPrompt;
 using TgLlmBot.Commands.ShowPersonalSystemPrompt;
 using TgLlmBot.Commands.Sticker;
 using TgLlmBot.Commands.Usage;
+using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Media;
 using TgLlmBot.Services.Telegram.SelfInformation;
@@ -29,37 +33,54 @@ namespace TgLlmBot.CommandDispatcher;
 
 public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatcher
 {
-    private static readonly HashSet<MessageType> AllowedMessageTypes =
-    [
+    /// <summary>
+    ///     Содержательные сообщения, которые ложатся в историю чата. Служебные - вход и выход
+    ///     участников, закреп, события тем форума и т.п. - в историю не попадают.
+    /// </summary>
+    /// <remarks>
+    ///     Модели показываются только картинки, стикеры, гифки и видео; от остального в истории
+    ///     остаётся описание по метаданным (см. <see cref="TelegramMessageMediaExtractor" />). Но
+    ///     сохраняется всё: иначе модель не знает, что в чат вообще что-то присылали, а обращение
+    ///     к боту в подписи к документу или голосовому терялось бы целиком.
+    /// </remarks>
+    private static readonly FrozenSet<MessageType> StoredMessageTypes = new[]
+    {
         MessageType.Text,
         MessageType.Photo,
+        // Вместе с живым фото Telegram присылает и обычное - его и сохраняем
+        MessageType.LivePhoto,
         MessageType.Sticker,
         MessageType.Animation,
         MessageType.Video,
-        MessageType.VideoNote
-    ];
+        MessageType.VideoNote,
+        MessageType.Audio,
+        MessageType.Voice,
+        MessageType.Document,
+        MessageType.Poll,
+        MessageType.Location,
+        MessageType.Venue,
+        MessageType.Contact,
+        MessageType.Dice,
+        MessageType.Story,
+        MessageType.Game,
+        MessageType.Checklist,
+        MessageType.Invoice,
+        MessageType.PaidMedia
+    }.ToFrozenSet();
 
     private readonly ChatWithLlmCommandHandler _chatWithLlm;
-    private readonly DisplayHelpCommandHandler _displayHelp;
+
+    /// <summary>
+    ///     Таблица маршрутизации: имя команды - её обработчик.
+    /// </summary>
+    private readonly FrozenDictionary<string, Func<CommandRequest, CancellationToken, Task>> _commands;
+
     private readonly ILogger<DefaultTelegramCommandDispatcher> _logger;
     private readonly IMediaGroupTracker _mediaGroupTracker;
     private readonly IMediaRecognitionQueues _mediaRecognitionQueues;
     private readonly ITelegramMessageStorage _messageStorage;
-    private readonly ModelCommandHandler _model;
     private readonly DefaultTelegramCommandDispatcherOptions _options;
-    private readonly PingCommandHandler _ping;
-    private readonly RepoCommandHandler _repo;
-    private readonly ResetChatSystemPromptCommandHandler _resetChatSystemPrompt;
-    private readonly ResetPersonalSystemPromptCommandHandler _resetPersonalSystemPrompt;
     private readonly ITelegramSelfInformation _self;
-    private readonly SetChatLimitCommandHandler _setChatLimit;
-    private readonly SetChatSystemPromptCommandHandler _setChatSystemPrompt;
-    private readonly SetLimitCommandHandler _setLimit;
-    private readonly SetPersonalSystemPromptCommandHandler _setPersonalSystemPrompt;
-    private readonly ShowChatSystemPromptCommandHandler _showChatSystemPrompt;
-    private readonly ShowPersonalSystemPromptCommandHandler _showPersonalSystemPrompt;
-    private readonly UsageCommandHandler _usage;
-    private readonly SendStickerCommandHandler _stickerHandler;
 
     public DefaultTelegramCommandDispatcher(
         DefaultTelegramCommandDispatcherOptions options,
@@ -108,63 +129,65 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         _options = options;
         _self = self;
         _messageStorage = messageStorage;
-        _displayHelp = displayHelp;
         _chatWithLlm = chatWithLlm;
-        _ping = ping;
-        _repo = repo;
-        _model = model;
-        _usage = usage;
-        _setChatSystemPrompt = setChatSystemPrompt;
-        _resetChatSystemPrompt = resetChatSystemPrompt;
-        _setPersonalSystemPrompt = setPersonalSystemPrompt;
-        _resetPersonalSystemPrompt = resetPersonalSystemPrompt;
-        _showChatSystemPrompt = showChatSystemPrompt;
-        _showPersonalSystemPrompt = showPersonalSystemPrompt;
-        _setLimit = setLimit;
-        _setChatLimit = setChatLimit;
-        _stickerHandler = stickerHandler;
         _mediaRecognitionQueues = mediaRecognitionQueues;
         _mediaGroupTracker = mediaGroupTracker;
         _logger = logger;
+
+        var commands = new Dictionary<string, Func<CommandRequest, CancellationToken, Task>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [CommandNames.Help] = (x, ct) => displayHelp.HandleAsync(new(x.Message, x.Type), ct),
+            [CommandNames.Ping] = (x, ct) => ping.HandleAsync(new(x.Message, x.Type), ct),
+            [CommandNames.Repo] = (x, ct) => repo.HandleAsync(new(x.Message, x.Type), ct),
+            [CommandNames.Model] = (x, ct) => model.HandleAsync(new(x.Message, x.Type), ct),
+            [CommandNames.Usage] = (x, ct) => usage.HandleAsync(new(x.Message, x.Type), ct),
+            [CommandNames.SetChatPrompt] = (x, ct) => setChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
+            [CommandNames.ResetChatPrompt] = (x, ct) => resetChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
+            [CommandNames.ShowChatPrompt] = (x, ct) => showChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
+            [CommandNames.SetPersonalPrompt] = (x, ct) => setPersonalSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
+            [CommandNames.ResetPersonalPrompt] = (x, ct) => resetPersonalSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
+            [CommandNames.ShowPersonalPrompt] = (x, ct) => showPersonalSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
+            [CommandNames.SetLimit] = (x, ct) => setLimit.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
+            [CommandNames.SetChatLimit] = (x, ct) => setChatLimit.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
+            [CommandNames.Sticker] = (x, ct) => stickerHandler.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct)
+        };
+        _commands = commands.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
-    public async Task HandleMessageAsync(Message? message, UpdateType type, CancellationToken cancellationToken)
+    public async Task HandleMessageAsync(Message message, UpdateType type, MessageDispatchMode mode, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(message);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (message is null)
+        if (!StoredMessageTypes.Contains(message.Type))
         {
-            return;
-        }
-
-        if (!AllowedMessageTypes.Contains(message.Type))
-        {
-            // Единственное место, где сообщение исчезает бесследно. Без этой строчки
-            // "бот не видит такие-то вложения" не отличить от проблемы дальше по пути
+            // Единственное место, где содержательное сообщение не попадает в историю. Без этой
+            // строчки "бот не видит такие-то сообщения" не отличить от проблемы дальше по пути
             Log.MessageTypeNotSupported(_logger, message.Type, message.Chat.Id, message.MessageId);
             return;
         }
 
         var self = _self.GetSelf();
         var storedMessage = await _messageStorage.StoreMessageAsync(message, self, cancellationToken);
-        var chatWithLlmCommand = TryCreateChatWithLlmCommand(message, type, self);
-        var hasSupportedMedia = storedMessage.Media.Any(static m => m.HasShowableFile);
         var isBotOwnMessage = storedMessage.IsLlmReplyToMessage;
+        var respond = mode is MessageDispatchMode.Respond && !isBotOwnMessage;
 
         // Регистрируем альбом даже без вложений: по этой отметке обработчик ответа понимает,
         // что пачка ещё едет, и не отвечает по половине картинок
-        if (!isBotOwnMessage && !string.IsNullOrEmpty(storedMessage.MediaGroupId))
+        if (respond && !string.IsNullOrEmpty(storedMessage.MediaGroupId))
         {
             _mediaGroupTracker.Register(storedMessage.ChatId, storedMessage.MediaGroupId);
         }
 
-        if (!isBotOwnMessage && hasSupportedMedia)
+        // Любое сообщение с вложениями ложится в историю: компактное описание готовит фоновый
+        // воркер - оно нужно на будущее, когда вложение уйдёт из актуального контекста. Ответ
+        // на сообщение при этом ничего не ждёт: свои вложения и вложения реплая уезжают в запрос
+        // к модели сами по себе. Описывать есть что, только пока вложение не описано: у нового
+        // сообщения это все вложения с файлом, а у правки - только заменённые (неизменившиеся
+        // хранилище оставляет вместе с готовыми описаниями).
+        if (!isBotOwnMessage && storedMessage.Media.Any(static m => m.Status is DbMediaRecognitionStatus.Pending && m.HasShowableFile))
         {
-            // Любое сообщение с вложениями ложится в историю: компактное описание готовит
-            // фоновый воркер - оно нужно на будущее, когда вложение уйдёт из актуального
-            // контекста. Ответ на сообщение при этом ничего не ждёт: свои вложения и вложения
-            // реплая уезжают в запрос к модели сами по себе.
-            // Постановка без блокировки: переполнение не смертельно, недоделанное подберёт подчистка.
+            // Постановка без блокировки: переполнение не смертельно, недоделанное подберёт подчистка
             var job = new MediaRecognitionJob(storedMessage);
             if (!_mediaRecognitionQueues.TryEnqueue(storedMessage.ChatId, job))
             {
@@ -172,101 +195,20 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
             }
         }
 
-        // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract
-        var rawPrompt = $"{message.Text?.Trim()?.ToLowerInvariant()}";
-        switch (rawPrompt)
+        if (!respond)
         {
-            case "!help":
-                {
-                    var command = new DisplayHelpCommand(message, type);
-                    await _displayHelp.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!ping":
-                {
-                    var command = new PingCommand(message, type);
-                    await _ping.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!repo":
-                {
-                    var command = new RepoCommand(message, type);
-                    await _repo.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!model":
-                {
-                    var command = new ModelCommand(message, type);
-                    await _model.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!usage":
-                {
-                    var command = new UsageCommand(message, type);
-                    await _usage.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!chat_role_reset":
-                {
-                    var command = new ResetChatSystemPromptCommand(message, type, self);
-                    await _resetChatSystemPrompt.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!personal_role_reset":
-                {
-                    var command = new ResetPersonalSystemPromptCommand(message, type, self);
-                    await _resetPersonalSystemPrompt.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!personal_role_show":
-                {
-                    var command = new ShowPersonalSystemPromptCommand(message, type, self);
-                    await _showPersonalSystemPrompt.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!chat_role_show":
-                {
-                    var command = new ShowChatSystemPromptCommand(message, type, self);
-                    await _showChatSystemPrompt.HandleAsync(command, cancellationToken);
-                    return;
-                }
-        }
-
-        if (rawPrompt.StartsWith("!chat_role", StringComparison.Ordinal))
-        {
-            var command = new SetChatSystemPromptCommand(message, type, self);
-            await _setChatSystemPrompt.HandleAsync(command, cancellationToken);
             return;
         }
 
-        if (rawPrompt.StartsWith("!personal_role", StringComparison.Ordinal))
+        if (TelegramCommandParser.TryParse(message.Text, self.Username, out var parsedCommand)
+            && _commands.TryGetValue(parsedCommand.Name, out var handleCommandAsync))
         {
-            var command = new SetPersonalSystemPromptCommand(message, type, self);
-            await _setPersonalSystemPrompt.HandleAsync(command, cancellationToken);
+            Log.HandlingCommand(_logger, parsedCommand.Name, message.Chat.Id, message.MessageId);
+            await handleCommandAsync(new(message, type, self, parsedCommand.Arguments), cancellationToken);
             return;
         }
 
-        if (rawPrompt.StartsWith("!set_chat_limit", StringComparison.Ordinal))
-        {
-            var command = new SetChatLimitCommand(message, type, self);
-            await _setChatLimit.HandleAsync(command, cancellationToken);
-            return;
-        }
-
-        if (rawPrompt.StartsWith("!set_limit", StringComparison.Ordinal))
-        {
-            var command = new SetLimitCommand(message, type, self);
-            await _setLimit.HandleAsync(command, cancellationToken);
-            return;
-        }
-
-        if (rawPrompt.StartsWith("!sticker", StringComparison.Ordinal))
-        {
-            var command = new SendStickerCommand(message, type, self);
-            await _stickerHandler.HandleAsync(command, cancellationToken);
-            return;
-        }
-
+        var chatWithLlmCommand = TryCreateChatWithLlmCommand(message, type, self);
         if (chatWithLlmCommand is not null)
         {
             await _chatWithLlm.HandleAsync(chatWithLlmCommand, cancellationToken);
@@ -278,16 +220,7 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
     /// </summary>
     private ChatWithLlmCommand? TryCreateChatWithLlmCommand(Message message, UpdateType type, User self)
     {
-        var prompt = message.Text ?? message.Caption;
-        var isAddressedToBot = message.Chat.Type switch
-        {
-            ChatType.Private => true,
-            ChatType.Group or ChatType.Supergroup =>
-                prompt?.StartsWith(_options.BotName, StringComparison.OrdinalIgnoreCase) is true
-                || message.ReplyToMessage?.From?.Id == self.Id,
-            _ => false
-        };
-        if (!isAddressedToBot)
+        if (!BotAddressing.IsAddressedToBot(message, self, _options.BotName))
         {
             return null;
         }
@@ -300,8 +233,13 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
             return null;
         }
 
-        return new(message, type, self, prompt);
+        return new(message, type, self, message.Text ?? message.Caption);
     }
+
+    /// <summary>
+    ///     Разобранная команда вместе с сообщением, из которого её достали.
+    /// </summary>
+    private sealed record CommandRequest(Message Message, UpdateType Type, User Self, string Arguments);
 
     private static partial class Log
     {
@@ -310,5 +248,8 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
 
         [LoggerMessage(Level = LogLevel.Debug, Message = "Skipped message {MessageId} in chat {ChatId}: {MessageType} is not a supported message type")]
         public static partial void MessageTypeNotSupported(ILogger logger, MessageType messageType, long chatId, int messageId);
+
+        [LoggerMessage(Level = LogLevel.Debug, Message = "Handling command {CommandName} from message {MessageId} in chat {ChatId}")]
+        public static partial void HandlingCommand(ILogger logger, string commandName, long chatId, int messageId);
     }
 }

@@ -97,7 +97,7 @@ public sealed partial class DefaultTelegramRequestHandler : ITelegramRequestHand
 
         try
         {
-            await _commandDispatcher.HandleMessageAsync(message, type, cancellationToken);
+            await _commandDispatcher.HandleMessageAsync(message, type, MessageDispatchMode.Respond, cancellationToken);
         }
         catch (Exception ex)
         {

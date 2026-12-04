@@ -40,10 +40,21 @@ public class SetChatSystemPromptCommandHandler : AbstractCommandHandler<SetChatS
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var prompt = $"{command.Message.Text?.Trim()}".Trim();
-            if (prompt.StartsWith("!chat_role", StringComparison.Ordinal))
+            var prompt = command.Arguments;
+            if (string.IsNullOrWhiteSpace(prompt))
             {
-                prompt = prompt["!chat_role".Length..].Trim();
+                // Пустая команда раньше молча сбрасывала промпт и отвечала "успешно изменён"
+                var hint = await _bot.SendMessage(
+                    command.Message.Chat,
+                    "⚠️ Напиши текст промпта после команды, например: !chat_role общайся на древнерусском. Сбросить промпт чата - !chat_role_reset",
+                    ParseMode.None,
+                    new()
+                    {
+                        MessageId = command.Message.MessageId
+                    },
+                    cancellationToken: cancellationToken);
+                await _storage.StoreMessageAsync(hint, command.Self, cancellationToken);
+                return;
             }
 
             var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
