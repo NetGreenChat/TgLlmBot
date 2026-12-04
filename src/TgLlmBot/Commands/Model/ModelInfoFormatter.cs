@@ -26,10 +26,12 @@ public static class ModelInfoFormatter
         return builder.ToString();
     }
 
-    public static string BuildToolResponse(ModelCommandHandlerOptions options)
+    // Результат - JsonElement-объект, а не готовая строка: строку AIFunctionFactory сериализовал бы
+    // ещё раз, и модель получила бы JSON, закодированный внутрь JSON-строки
+    public static JsonElement BuildToolResponse(ModelCommandHandlerOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return JsonSerializer.Serialize(new
+        return JsonSerializer.SerializeToElement(new
         {
             provider = GetBaseUrl(options.Endpoint),
             model = options.Model,
