@@ -159,7 +159,9 @@ public static class TelegramMessageMediaExtractor
                 DescribeFile(null, null, null, voice.Duration, voice.FileSize)));
         }
 
-        if (message.Document is not null)
+        // Гифку Telegram для обратной совместимости присылает ещё и документом - второй раз её
+        // в историю не кладём
+        if (message.Document is not null && message.Animation is null)
         {
             var document = message.Document;
             result.Add(MetadataOnly(

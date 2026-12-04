@@ -31,7 +31,10 @@ public interface IMediaRecognitionQueues
     bool TryEnqueue(long chatId, MediaRecognitionJob job);
 
     /// <summary>
-    ///     Завершает все очереди - новые задания больше не принимаются, уже поставленные будут дочитаны.
+    ///     Завершает все очереди - новые задания больше не принимаются. При остановке процесса
+    ///     поставленные задания не дочитываются: их вложения остаются
+    ///     <see cref="TgLlmBot.DataAccess.Models.DbMediaRecognitionStatus.Pending" />, и после перезапуска
+    ///     их подбирает подчистка.
     /// </summary>
     void Complete();
 }
