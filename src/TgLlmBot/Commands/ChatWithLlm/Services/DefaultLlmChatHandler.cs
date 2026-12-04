@@ -235,6 +235,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     (например, видео, которое он не смог декодировать), запрос повторяется без них -
     ///     сначала без видео, потом без вложений вовсе, - а вложения уходят текстовым описанием.
     /// </summary>
+    /// <remarks>
+    ///     Запрос, который просто не влез в лимит сервера модели (тело растёт с каждым раундом
+    ///     tool-loop'а), повторяется так же, но сами вложения при этом исправны: они описываются
+    ///     как не поместившиеся в запрос, а не как те, что сервер не смог открыть.
+    /// </remarks>
     private async Task<string> GenerateAnswerAsync(ChatWithLlmCommand command, LlmRequest request, CancellationToken cancellationToken)
     {
         var embedded = request.Embedded;
@@ -251,8 +256,16 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             {
                 var dropped = SelectMediaToDrop(embedded);
                 embedded = embedded.Except(dropped).ToList();
-                rejected.AddRange(dropped);
-                Log.EmbeddedMediaRejected(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                if (IsRequestTooLarge(ex))
+                {
+                    Log.EmbeddedMediaDroppedBySize(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+                else
+                {
+                    rejected.AddRange(dropped);
+                    Log.EmbeddedMediaRejected(_logger, ex, ex.Status, dropped.Count, embedded.Count);
+                }
+
                 continue;
             }
 
@@ -273,6 +286,21 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     private static bool IsRejectedRequest(ClientResultException exception)
     {
         return exception.Status is 400 or 413 or 415 or 422;
+    }
+
+    /// <summary>
+    ///     Запрос не влез в лимиты сервера модели: по размеру тела (vLLM отвечает 400 «Failed to
+    ///     buffer the request body: length limit exceeded») или по длине контекста. Вложения тут
+    ///     ни при чём - они просто заняли место.
+    /// </summary>
+    private static bool IsRequestTooLarge(ClientResultException exception)
+    {
+        var message = exception.Message;
+        return exception.Status == 413
+               || message.Contains("length limit exceeded", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("too large", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum context length", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("maximum model length", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -1086,6 +1114,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM rejected the request with attached media (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
         public static partial void EmbeddedMediaRejected(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request with attached media did not fit into the server limits (HTTP {Status}), retrying without {DroppedCount} of them ({KeptCount} left)")]
+        public static partial void EmbeddedMediaDroppedBySize(ILogger logger, Exception exception, int status, int droppedCount, int keptCount);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM answer in chat {ChatId} was cut off by the output token limit")]
         public static partial void ResponseTruncatedByLength(ILogger logger, long chatId);

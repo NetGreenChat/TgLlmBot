@@ -1,4 +1,6 @@
+using System.ClientModel.Primitives;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -92,6 +94,70 @@ public class DefaultLlmChatHandlerTests
         Assert.DoesNotContain("video_url", setup.Llm.Requests[1], StringComparison.Ordinal);
         Assert.Contains("[видео: Кот прыгает на стол]", LastUserText(setup.Llm.Requests[1]), StringComparison.Ordinal);
         Assert.Single(setup.Telegram.Sent);
+    }
+
+    [Fact]
+    public async Task RequestTooLarge_DropsVideoWithoutCallingItBroken()
+    {
+        using var setup = new Setup((index, _) => index == 0
+            ? FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "Failed to buffer the request body: length limit exceeded")
+            : FakeLlmServer.TextResponse("Видео пока не разглядел"));
+        var current = setup.AddMessage(10, Ivan, null, 0, media: Media(DbMediaKind.Video, "v1"));
+        current.Caption = "Альфа, что на видео?";
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile([4, 5, 6], "video/webm");
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        var retry = setup.Llm.Requests[1];
+        Assert.DoesNotContain("video_url", retry, StringComparison.Ordinal);
+        // Видео исправно, просто запрос с ним не влез: оно описано как не приложенное, а не как сломанное
+        var text = LastUserText(retry);
+        Assert.DoesNotContain("не смог открыть", text, StringComparison.Ordinal);
+        Assert.Contains("[видео: Описание ещё готовится, разглядеть не успели.]", text, StringComparison.Ordinal);
+        Assert.Equal("Видео пока не разглядел", Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task HugeToolResult_DoesNotPushRequestWithVideoOverServerLimit()
+    {
+        // Лимит тела vLLM: 32 МиБ. Видео занимает весь бюджет вложений, инструмент отдаёт 11 млн символов
+        const int serverLimit = 33_554_432;
+        var sizes = new List<int>();
+        var hugeResult = new string('x', 11_000_000);
+        using var setup = new Setup(
+            (_, body) =>
+            {
+                var size = Encoding.UTF8.GetByteCount(body);
+                lock (sizes)
+                {
+                    sizes.Add(size);
+                }
+
+                if (size > serverLimit)
+                {
+                    return FakeLlmServer.ErrorResponse(HttpStatusCode.BadRequest, "Failed to buffer the request body: length limit exceeded");
+                }
+
+                return body.Contains("\"role\":\"tool\"", StringComparison.Ordinal)
+                    ? FakeLlmServer.TextResponse("На видео кот, а модель - тестовая")
+                    : FakeLlmServer.ToolCallResponse("get_model_info");
+            },
+            modelInfoTool: AIFunctionFactory.Create(() => hugeResult, "get_model_info", "Модель"));
+        var video = Media(DbMediaKind.Video, "v1", 17 * MegaByte);
+        var current = setup.AddMessage(10, Ivan, null, 0, media: video);
+        current.Caption = "Альфа, что на видео и какая у тебя модель?";
+        setup.Preparer.Prepared["v1"] = PreparedMedia.VideoFile(new byte[17 * MegaByte], "video/mp4");
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, sizes.Count);
+        Assert.All(sizes, static size => Assert.True(size < serverLimit, $"request body {size} bytes"));
+        // Второй раунд: видео на месте, результат инструмента обрезан с пометкой
+        var second = setup.Llm.Requests[1];
+        Assert.Contains("video_url", second, StringComparison.Ordinal);
+        Assert.Contains("[Результат инструмента обрезан", second, StringComparison.Ordinal);
+        Assert.Equal("На видео кот, а модель - тестовая", Assert.Single(setup.Telegram.Sent).Text);
     }
 
     [Fact]
@@ -313,13 +379,23 @@ public class DefaultLlmChatHandlerTests
         private readonly MultimodalChatClient _multimodal;
         private readonly IChatClient _pipeline;
 
-        public Setup(Func<int, string, HttpResponseMessage?> respond)
+        /// <param name="respond">Ответы сервера модели по номеру запроса и его телу.</param>
+        /// <param name="networkTimeout">Таймаут одного HTTP-запроса к модели.</param>
+        /// <param name="retryPolicy">Политика повторов клиента модели; по умолчанию без повторов.</param>
+        /// <param name="modelInfoTool">Инструмент <c>get_model_info</c>.</param>
+        public Setup(
+            Func<int, string, HttpResponseMessage?> respond,
+            TimeSpan? networkTimeout = null,
+            PipelinePolicy? retryPolicy = null,
+            AIFunction? modelInfoTool = null)
         {
             Llm = new(respond);
-            _multimodal = new(Llm.CreateChatClient(), false);
+            _multimodal = new(Llm.CreateClient(networkTimeout, retryPolicy).GetChatClient(FakeLlmServer.Model).AsIChatClient(), false);
+            // Как в Program.cs: вызовы инструментов идут через LlmToolInvoker
+            var toolInvoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), NullLogger<LlmToolInvoker>.Instance);
             _pipeline = _multimodal
                 .AsBuilder()
-                .UseFunctionInvocation()
+                .UseFunctionInvocation(configure: functionInvocation => functionInvocation.FunctionInvoker = toolInvoker.InvokeAsync)
                 .Build();
             var pipeline = _pipeline;
             var delivery = new LlmResponseDelivery(
@@ -338,7 +414,7 @@ public class DefaultLlmChatHandlerTests
                 new FixedTimeProvider(Now),
                 pipeline,
                 capabilities,
-                AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
+                modelInfoTool ?? AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
                 Preparer,
                 new FakeGroupTracker(),
                 new FakeSystemPrompts(),

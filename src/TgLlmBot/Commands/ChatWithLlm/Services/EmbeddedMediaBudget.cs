@@ -11,7 +11,9 @@ namespace TgLlmBot.Commands.ChatWithLlm.Services;
 ///         400 «length limit exceeded», а тело больше ~40 МБ он обрывает разрывом соединения.
 ///         Вложения уходят data-url в base64 (это чистый ASCII: символ - байт), и вместе с текстом
 ///         запроса им отведено <see cref="MaxRequestChars" />. Остаток лимита - запас на JSON,
-///         описания инструментов и их результаты в следующих раундах tool-loop'а.
+///         описания инструментов и их результаты в следующих раундах tool-loop'а: результат
+///         инструмента обрезается (<see cref="TgLlmBot.Services.Llm.LlmToolInvoker.DefaultMaxResultChars" />),
+///         и в запас их влезают десятки.
 ///     </para>
 ///     <para>
 ///         Размер файла Telegram сообщает заранее, поэтому то, что заведомо не влезет (base64 -

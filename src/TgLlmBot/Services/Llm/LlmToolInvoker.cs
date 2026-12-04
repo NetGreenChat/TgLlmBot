@@ -33,9 +33,22 @@ namespace TgLlmBot.Services.Llm;
 ///         текстовый результат превращается в обычную строку, а JSON - в компактную строку, до
 ///         любой сериализации: одинаково и для запросов с вложениями, и без.
 ///     </para>
+///     <para>
+///         Длина результата ограничена: файл из GitHub или выдача поиска бывают на мегабайты, а
+///         тело запроса к модели пересобирается на каждом раунде tool-loop'а вместе с вложениями и
+///         обязано влезть в лимит сервера модели (см. <c>EmbeddedMediaBudget</c>). Длинный
+///         результат обрезается, и модель видит в конце явную пометку об этом.
+///     </para>
 /// </remarks>
 public sealed partial class LlmToolInvoker
 {
+    /// <summary>
+    ///     Сколько символов результата инструмента модель видит по умолчанию: это порядка 25-30
+    ///     тысяч токенов и пара сотен килобайт тела запроса - десятки таких результатов влезают в
+    ///     запас, который бюджет вложений оставляет под tool-loop.
+    /// </summary>
+    public const int DefaultMaxResultChars = 100_000;
+
     private static readonly JsonWriterOptions CompactWriterOptions = new()
     {
         // Кириллицу не экранируем - так же, как её пишет в тело запроса OpenAI SDK
@@ -44,13 +57,24 @@ public sealed partial class LlmToolInvoker
     };
 
     private readonly ILogger<LlmToolInvoker> _logger;
+    private readonly int _maxResultChars;
     private readonly TimeSpan _timeout;
 
     public LlmToolInvoker(TimeSpan timeout, ILogger<LlmToolInvoker> logger)
+        : this(timeout, DefaultMaxResultChars, logger)
+    {
+    }
+
+    /// <param name="timeout">Таймаут одного вызова инструмента.</param>
+    /// <param name="maxResultChars">Сколько символов результата показывать модели - остальное обрезается.</param>
+    /// <param name="logger">Логгер.</param>
+    public LlmToolInvoker(TimeSpan timeout, int maxResultChars, ILogger<LlmToolInvoker> logger)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxResultChars, 1);
         ArgumentNullException.ThrowIfNull(logger);
         _timeout = timeout;
+        _maxResultChars = maxResultChars;
         _logger = logger;
     }
 
@@ -71,7 +95,7 @@ public sealed partial class LlmToolInvoker
             var result = await context.Function.InvokeAsync(context.Arguments, timeout.Token);
             var elapsedMs = (long) Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             Log.ToolInvoked(_logger, name, elapsedMs);
-            return NormalizeResult(result);
+            return LimitResult(name, NormalizeResult(result));
         }
         catch (Exception ex) when (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -104,6 +128,58 @@ public sealed partial class LlmToolInvoker
                 return ToCompactJson(element);
             default:
                 return result;
+        }
+    }
+
+    /// <summary>
+    ///     Результат, который модель увидит целиком, - или его начало с пометкой об обрезке, если он
+    ///     длиннее <see cref="_maxResultChars" /> символов.
+    /// </summary>
+    /// <remarks>
+    ///     Нетекстовый результат (например, двоичный файл, приложенный к ответу MCP-сервера) коннектор
+    ///     запишет в запрос JSON-ом - его длина и считается. Если он длиннее предела, модель получает
+    ///     обрезанный текст этого JSON вместо объекта.
+    /// </remarks>
+    private object? LimitResult(string toolName, object? result)
+    {
+        var text = result as string ?? SerializeLikeConnector(result);
+        if (text is null || text.Length <= _maxResultChars)
+        {
+            return result;
+        }
+
+        Log.ToolResultTruncated(_logger, toolName, text.Length, _maxResultChars);
+        var kept = _maxResultChars;
+        // Не резать суррогатную пару пополам: половинка эмодзи - невалидный UTF-16
+        if (char.IsHighSurrogate(text[kept - 1]))
+        {
+            kept--;
+        }
+
+        var note = string.Create(
+            CultureInfo.InvariantCulture,
+            $"[Результат инструмента обрезан: он слишком длинный, показаны первые {kept} из {text.Length} символов. Что было дальше, ты не видел - не выдумывай это.]");
+        return string.Concat(text.AsSpan(0, kept), Environment.NewLine, Environment.NewLine, note);
+    }
+
+    /// <summary>
+    ///     Нетекстовый результат так, как его запишет в запрос коннектор OpenAI, или
+    ///     <see langword="null" />, если сериализовать его нельзя (тогда коннектор отправит пустую строку).
+    /// </summary>
+    private static string? SerializeLikeConnector(object? result)
+    {
+        if (result is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Serialize(result, AIJsonUtilities.DefaultOptions.GetTypeInfo<object>());
+        }
+        catch (NotSupportedException)
+        {
+            return null;
         }
     }
 
@@ -144,5 +220,8 @@ public sealed partial class LlmToolInvoker
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Tool {ToolName} did not respond within {TimeoutSeconds} s and was cancelled")]
         public static partial void ToolTimedOut(ILogger logger, Exception exception, string toolName, long timeoutSeconds);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Result of tool {ToolName} is {ResultChars} chars long, the model sees only the first {MaxChars}")]
+        public static partial void ToolResultTruncated(ILogger logger, string toolName, int resultChars, int maxChars);
     }
 }
