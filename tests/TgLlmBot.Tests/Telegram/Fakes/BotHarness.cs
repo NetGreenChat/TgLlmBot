@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using TgLlmBot.CommandDispatcher;
@@ -48,7 +49,9 @@ internal sealed class BotHarness : IDisposable
 
     public const string BotName = "Альфа";
 
-    public BotHarness(DateTimeOffset? skipMessagesOlderThan = null)
+    private TelegramUpdatesReceiver? _receiver;
+
+    public BotHarness(DateTimeOffset? skipMessagesOlderThan = null, TimeSpan? pollingErrorDelay = null)
     {
         Bot = Api.CreateClient();
         Self = new()
@@ -100,7 +103,8 @@ internal sealed class BotHarness : IDisposable
         services.AddSingleton<ITelegramCommandDispatcher, DefaultTelegramCommandDispatcher>();
         services.AddSingleton(new DefaultTelegramRequestHandlerOptions(
             skipMessagesOlderThan ?? DateTimeOffset.UtcNow.AddMinutes(-1),
-            new HashSet<long> { GroupChatId, PrivateChatId }));
+            new HashSet<long> { GroupChatId, PrivateChatId },
+            pollingErrorDelay));
         services.AddSingleton<ITelegramRequestHandler, DefaultTelegramRequestHandler>();
         Services = services.BuildServiceProvider(new ServiceProviderOptions
         {
@@ -161,8 +165,20 @@ internal sealed class BotHarness : IDisposable
         return Dispatcher.HandleMessageAsync(message, global::Telegram.Bot.Types.Enums.UpdateType.Message, mode, CancellationToken.None);
     }
 
+    /// <summary>
+    ///     Включает приём апдейтов так же, как это делает <c>Program.Main</c>.
+    /// </summary>
+    public TelegramUpdatesReceiver StartReceiving()
+    {
+        _receiver = new(Bot, RequestHandler, Lifetime, Services.GetRequiredService<ILogger<TelegramUpdatesReceiver>>());
+        _receiver.Start();
+        return _receiver;
+    }
+
     public void Dispose()
     {
+        // Цикл приёма живёт в фоне: без остановки он продолжал бы опрашивать уже освобождённый фейк
+        _receiver?.Dispose();
         Services.Dispose();
         Lifetime.Dispose();
         Api.Dispose();

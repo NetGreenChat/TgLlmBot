@@ -102,15 +102,22 @@ public partial class Program
                 var logger = hostLoggerFactory.CreateLogger<Program>();
                 LogApplicationStarting(logger);
                 var botClient = host.Services.GetRequiredService<TelegramBotClient>();
-                var requestHandler = host.Services.GetRequiredService<ITelegramRequestHandler>();
                 LogGettingSelfInformation(logger);
                 var self = await botClient.GetMe(CancellationToken.None);
                 selfInfo.SetSelf(self);
                 LogGotSelfInformationSuccessful(logger);
-                botClient.OnMessage += requestHandler.OnMessageAsync;
-                botClient.OnError += requestHandler.OnErrorAsync;
-                botClient.OnUpdate += requestHandler.OnUpdateAsync;
-                await host.RunAsync(CancellationToken.None);
+                // Приём апдейтов включается, когда фоновые воркеры уже запущены, и выключается
+                // первым делом при остановке: очереди при этом не дочитываются
+                using (var updatesReceiver = new TelegramUpdatesReceiver(
+                           botClient,
+                           host.Services.GetRequiredService<ITelegramRequestHandler>(),
+                           host.Services.GetRequiredService<IHostApplicationLifetime>(),
+                           hostLoggerFactory.CreateLogger<TelegramUpdatesReceiver>()))
+                {
+                    await host.StartAsync(CancellationToken.None);
+                    updatesReceiver.Start();
+                    await host.WaitForShutdownAsync(CancellationToken.None);
+                }
             }
         }
         catch (Exception ex)
@@ -188,13 +195,16 @@ public partial class Program
         builder.Services.AddSingleton<ITelegramMarkdownConverter, DefaultTelegramMarkdownConverter>();
         // Telegram bot self-info (to allow the bot to know about itself)
         builder.Services.AddSingleton<ITelegramSelfInformation>(selfInfo);
-        // Request handling
-        builder.Services.AddSingleton(resolver =>
-        {
-            var timeProvider = resolver.GetRequiredService<TimeProvider>();
-            var currentTime = DateTimeOffset.FromUnixTimeSeconds(timeProvider.GetUtcNow().ToUnixTimeSeconds());
-            return new DefaultTelegramRequestHandlerOptions(currentTime, config.Telegram.AllowedChatIds);
-        });
+        // Request handling: всё, что отправлено до запуска процесса, пришло, пока бот не работал, -
+        // такое сохраняется в историю, но без ответа. Момент фиксируется здесь, а не при первом
+        // резолве: иначе сообщения, пришедшие за время миграций и подключения MCP, считались бы бэклогом.
+        // Telegram отдаёт дату с точностью до секунды
+        var startedAt = DateTimeOffset.FromUnixTimeSeconds(TimeProvider.System.GetUtcNow().ToUnixTimeSeconds());
+        // После неудачного getUpdates - пауза (по умолчанию 2 с), чтобы цикл приёма не крутился вхолостую
+        builder.Services.AddSingleton(new DefaultTelegramRequestHandlerOptions(
+            startedAt,
+            config.Telegram.AllowedChatIds,
+            DefaultTelegramRequestHandlerOptions.DefaultPollingErrorDelay));
         builder.Services.AddSingleton<ITelegramRequestHandler, DefaultTelegramRequestHandler>();
         // Command dispatch
         builder.Services.AddSingleton(new DefaultTelegramCommandDispatcherOptions(config.Telegram.BotName));

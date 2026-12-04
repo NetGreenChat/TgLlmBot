@@ -49,6 +49,11 @@ internal sealed class RecordingMessageStorage : ITelegramMessageStorage
     public Exception? FailWith { get; set; }
 
     /// <summary>
+    ///     Падать только на первом сохранении.
+    /// </summary>
+    public bool FailOnce { get; set; }
+
+    /// <summary>
     ///     Состояние вложений, с которым «сохраняются» сообщения; по умолчанию - как у нового сообщения.
     /// </summary>
     public Func<DbChatMessageMedia, DbMediaRecognitionStatus>? MediaStatus { get; set; }
@@ -62,9 +67,14 @@ internal sealed class RecordingMessageStorage : ITelegramMessageStorage
     {
         ArgumentNullException.ThrowIfNull(message);
         ArgumentNullException.ThrowIfNull(self);
-        if (FailWith is not null)
+        if (FailWith is { } failure)
         {
-            throw FailWith;
+            if (FailOnce)
+            {
+                FailWith = null;
+            }
+
+            throw failure;
         }
 
         Stored.Enqueue(message);
