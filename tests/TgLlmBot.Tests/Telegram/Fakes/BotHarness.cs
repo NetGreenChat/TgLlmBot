@@ -51,7 +51,10 @@ internal sealed class BotHarness : IDisposable
 
     private TelegramUpdatesReceiver? _receiver;
 
-    public BotHarness(DateTimeOffset? skipMessagesOlderThan = null, TimeSpan? pollingErrorDelay = null)
+    /// <param name="skipMessagesOlderThan">Когда «запустился» бот.</param>
+    /// <param name="pollingErrorDelay">Пауза после неудачного getUpdates.</param>
+    /// <param name="isLlmPaid">LLM платная: есть команда <c>!usage</c>.</param>
+    public BotHarness(DateTimeOffset? skipMessagesOlderThan = null, TimeSpan? pollingErrorDelay = null, bool isLlmPaid = false)
     {
         Bot = Api.CreateClient();
         Self = new()
@@ -79,17 +82,21 @@ internal sealed class BotHarness : IDisposable
         services.AddSingleton<ILlmRequestQueues>(LlmQueues);
         services.AddSingleton<IMediaRecognitionQueues>(MediaQueues);
         services.AddSingleton<IMediaGroupTracker>(MediaGroups);
-        services.AddSingleton<IOpenRouterKeyUsageProvider>(new StaticKeyUsageProvider());
         services.AddSingleton<ITelegramCommandResponder, DefaultTelegramCommandResponder>();
         services.AddSingleton<IChatAdminVerifier, DefaultChatAdminVerifier>();
-        services.AddSingleton(new DisplayHelpCommandHandlerOptions(BotName));
+        services.AddSingleton(new DisplayHelpCommandHandlerOptions(BotName, isLlmPaid));
         services.AddSingleton<DisplayHelpCommandHandler>();
         services.AddSingleton<ChatWithLlmCommandHandler>();
         services.AddSingleton(new ModelCommandHandlerOptions(new("http://llm.local/v1"), "test-model", true, true, false));
         services.AddSingleton<ModelCommandHandler>();
         services.AddSingleton<PingCommandHandler>();
         services.AddSingleton<RepoCommandHandler>();
-        services.AddSingleton<UsageCommandHandler>();
+        if (isLlmPaid)
+        {
+            services.AddSingleton<IOpenRouterKeyUsageProvider>(KeyUsage);
+            services.AddSingleton<UsageCommandHandler>();
+        }
+
         services.AddSingleton<ResetChatSystemPromptCommandHandler>();
         services.AddSingleton<SetChatSystemPromptCommandHandler>();
         services.AddSingleton<ResetPersonalSystemPromptCommandHandler>();
@@ -128,6 +135,8 @@ internal sealed class BotHarness : IDisposable
     public FakeMediaRecognitionQueues MediaQueues { get; } = new();
 
     public FakeMediaGroupTracker MediaGroups { get; } = new();
+
+    public FakeKeyUsageProvider KeyUsage { get; } = new();
 
     public FakeLifetime Lifetime { get; } = new();
 
@@ -184,12 +193,20 @@ internal sealed class BotHarness : IDisposable
         Api.Dispose();
     }
 
-    private sealed class StaticKeyUsageProvider : IOpenRouterKeyUsageProvider
+}
+
+/// <summary>
+///     Статистика ключа: заданный ответ или заданная ошибка.
+/// </summary>
+internal sealed class FakeKeyUsageProvider : IOpenRouterKeyUsageProvider
+{
+    public OpenRouterStats Stats { get; set; } = new(1.5m, 8.5m, 10m);
+
+    public Exception? FailWith { get; set; }
+
+    public Task<OpenRouterStats> GetOpenRouterKeyUsageAsync(CancellationToken cancellationToken)
     {
-        public Task<OpenRouterStats> GetOpenRouterKeyUsageAsync(CancellationToken cancellationToken)
-        {
-            return Task.FromResult(new OpenRouterStats(1.5m, 8.5m, 10m));
-        }
+        return FailWith is not null ? Task.FromException<OpenRouterStats>(FailWith) : Task.FromResult(Stats);
     }
 }
 

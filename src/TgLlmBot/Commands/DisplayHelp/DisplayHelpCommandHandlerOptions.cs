@@ -4,7 +4,7 @@ namespace TgLlmBot.Commands.DisplayHelp;
 
 public class DisplayHelpCommandHandlerOptions
 {
-    public DisplayHelpCommandHandlerOptions(string botName)
+    public DisplayHelpCommandHandlerOptions(string botName, bool isUsageAvailable)
     {
         if (string.IsNullOrWhiteSpace(botName))
         {
@@ -12,7 +12,13 @@ public class DisplayHelpCommandHandlerOptions
         }
 
         BotName = botName;
+        IsUsageAvailable = isUsageAvailable;
     }
 
     public string BotName { get; }
+
+    /// <summary>
+    ///     Есть ли команда <c>!usage</c>: только у платной LLM (<c>Llm:IsPaid</c>).
+    /// </summary>
+    public bool IsUsageAvailable { get; }
 }

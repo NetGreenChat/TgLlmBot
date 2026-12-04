@@ -10,7 +10,8 @@ public class LlmConfiguration
         string apiKey,
         string model,
         string defaultResponse,
-        LlmCapabilitiesConfiguration capabilities)
+        LlmCapabilitiesConfiguration capabilities,
+        bool isPaid)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(capabilities);
@@ -34,6 +35,7 @@ public class LlmConfiguration
         Model = model;
         DefaultResponse = defaultResponse;
         Capabilities = capabilities;
+        IsPaid = isPaid;
     }
 
     public Uri Endpoint { get; }
@@ -46,6 +48,11 @@ public class LlmConfiguration
     ///     и на вложения, если капабилити позволяют.
     /// </summary>
     public LlmCapabilitiesConfiguration Capabilities { get; }
+
+    /// <summary>
+    ///     LLM платная: работает команда <c>!usage</c> со статистикой ключа.
+    /// </summary>
+    public bool IsPaid { get; }
 
     public static LlmConfiguration Convert(LlmOptions options)
     {
@@ -61,6 +68,7 @@ public class LlmConfiguration
             options.ApiKey,
             options.Model,
             options.DefaultResponse,
-            capabilities);
+            capabilities,
+            options.IsPaid);
     }
 }

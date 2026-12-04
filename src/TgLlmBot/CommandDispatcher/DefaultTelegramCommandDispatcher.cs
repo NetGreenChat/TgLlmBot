@@ -91,7 +91,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         PingCommandHandler ping,
         RepoCommandHandler repo,
         ModelCommandHandler model,
-        UsageCommandHandler usage,
         SetChatSystemPromptCommandHandler setChatSystemPrompt,
         ResetChatSystemPromptCommandHandler resetChatSystemPrompt,
         SetPersonalSystemPromptCommandHandler setPersonalSystemPrompt,
@@ -103,7 +102,8 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         SendStickerCommandHandler stickerHandler,
         IMediaRecognitionQueues mediaRecognitionQueues,
         IMediaGroupTracker mediaGroupTracker,
-        ILogger<DefaultTelegramCommandDispatcher> logger)
+        ILogger<DefaultTelegramCommandDispatcher> logger,
+        UsageCommandHandler? usage = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(self);
@@ -113,7 +113,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         ArgumentNullException.ThrowIfNull(ping);
         ArgumentNullException.ThrowIfNull(repo);
         ArgumentNullException.ThrowIfNull(model);
-        ArgumentNullException.ThrowIfNull(usage);
         ArgumentNullException.ThrowIfNull(setChatSystemPrompt);
         ArgumentNullException.ThrowIfNull(resetChatSystemPrompt);
         ArgumentNullException.ThrowIfNull(setPersonalSystemPrompt);
@@ -140,7 +139,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
             [CommandNames.Ping] = (x, ct) => ping.HandleAsync(new(x.Message, x.Type), ct),
             [CommandNames.Repo] = (x, ct) => repo.HandleAsync(new(x.Message, x.Type), ct),
             [CommandNames.Model] = (x, ct) => model.HandleAsync(new(x.Message, x.Type), ct),
-            [CommandNames.Usage] = (x, ct) => usage.HandleAsync(new(x.Message, x.Type), ct),
             [CommandNames.SetChatPrompt] = (x, ct) => setChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
             [CommandNames.ResetChatPrompt] = (x, ct) => resetChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
             [CommandNames.ShowChatPrompt] = (x, ct) => showChatSystemPrompt.HandleAsync(new(x.Message, x.Type, x.Self), ct),
@@ -151,6 +149,12 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
             [CommandNames.SetChatLimit] = (x, ct) => setChatLimit.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct),
             [CommandNames.Sticker] = (x, ct) => stickerHandler.HandleAsync(new(x.Message, x.Type, x.Self, x.Arguments), ct)
         };
+        // Статистика ключа есть только у платной LLM: без неё !usage - не команда, а обычное сообщение
+        if (usage is not null)
+        {
+            commands.Add(CommandNames.Usage, (x, ct) => usage.HandleAsync(new(x.Message, x.Type), ct));
+        }
+
         _commands = commands.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 

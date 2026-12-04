@@ -213,7 +213,7 @@ public partial class Program
         builder.Services.AddSingleton<ITelegramCommandResponder, DefaultTelegramCommandResponder>();
         builder.Services.AddSingleton<IChatAdminVerifier, DefaultChatAdminVerifier>();
         // Command handlers
-        builder.Services.AddSingleton(new DisplayHelpCommandHandlerOptions(config.Telegram.BotName));
+        builder.Services.AddSingleton(new DisplayHelpCommandHandlerOptions(config.Telegram.BotName, config.Llm.IsPaid));
         builder.Services.AddSingleton<DisplayHelpCommandHandler>();
         builder.Services.AddSingleton<ChatWithLlmCommandHandler>();
         builder.Services.AddSingleton(new ModelCommandHandlerOptions(
@@ -225,7 +225,6 @@ public partial class Program
         builder.Services.AddSingleton<ModelCommandHandler>();
         builder.Services.AddSingleton<PingCommandHandler>();
         builder.Services.AddSingleton<RepoCommandHandler>();
-        builder.Services.AddSingleton<UsageCommandHandler>();
         builder.Services.AddSingleton<ResetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<SetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<ResetPersonalSystemPromptCommandHandler>();
@@ -401,9 +400,19 @@ public partial class Program
                 });
         }
 
-        // OpenRouter stats
-        builder.Services.AddSingleton(new DefaultOpenRouterKeyUsageProviderOptions(config.Llm.ApiKey));
-        builder.Services.AddHttpClient<IOpenRouterKeyUsageProvider, DefaultOpenRouterKeyUsageProvider>();
+        // Статистика ключа LLM (!usage) - только у платной LLM. Запрашивается у того же хоста, что и
+        // сама LLM, и без редиректов: ключ не должен уходить никуда, кроме сервера, которому он выдан
+        if (config.Llm.IsPaid)
+        {
+            builder.Services.AddSingleton(new DefaultOpenRouterKeyUsageProviderOptions(config.Llm.Endpoint, config.Llm.ApiKey));
+            builder.Services.AddHttpClient(DefaultOpenRouterKeyUsageProvider.HttpClientName)
+                .ConfigurePrimaryHttpMessageHandler(static () => new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false
+                });
+            builder.Services.AddSingleton<IOpenRouterKeyUsageProvider, DefaultOpenRouterKeyUsageProvider>();
+            builder.Services.AddSingleton<UsageCommandHandler>();
+        }
         // Separate typing status queue per allowed chat, so a slow cancellation in one chat
         // never holds up the others
         builder.Services.AddSingleton(new DefaultTypingStatusQueuesOptions(config.Telegram.AllowedChatIds));

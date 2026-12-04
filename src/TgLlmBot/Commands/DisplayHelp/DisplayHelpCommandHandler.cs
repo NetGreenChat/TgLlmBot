@@ -26,7 +26,7 @@ public class DisplayHelpCommandHandler : AbstractCommandHandler<DisplayHelpComma
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(responder);
         ArgumentNullException.ThrowIfNull(markdownConverter);
-        _response = markdownConverter.ConvertToSolidTelegramMarkdown(BuildHelpMarkdown(options.BotName));
+        _response = markdownConverter.ConvertToSolidTelegramMarkdown(BuildHelpMarkdown(options.BotName, options.IsUsageAvailable));
         _responder = responder;
     }
 
@@ -40,7 +40,9 @@ public class DisplayHelpCommandHandler : AbstractCommandHandler<DisplayHelpComma
     /// <summary>
     ///     Текст справки в обычном Markdown - до конвертации в MarkdownV2 Telegram.
     /// </summary>
-    public static string BuildHelpMarkdown(string botName)
+    /// <param name="botName">Имя, по которому к боту обращаются.</param>
+    /// <param name="isUsageAvailable">Есть ли команда <c>!usage</c> (только у платной LLM).</param>
+    public static string BuildHelpMarkdown(string botName, bool isUsageAvailable)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(botName);
         var stickers = string.Join(", ", SendStickerCommandHandler.StickerNames.Select(static x => $"`{x}`"));
@@ -64,7 +66,11 @@ public class DisplayHelpCommandHandler : AbstractCommandHandler<DisplayHelpComma
         AppendCommand(builder, CommandNames.Ping, "проверка работоспособности бота");
         AppendCommand(builder, CommandNames.Model, "отображает текущую используемую LLM и endpoint к которому идут обращения");
         AppendCommand(builder, CommandNames.Repo, "ссылка на GitHub репозиторий с исходным кодом бота");
-        AppendCommand(builder, CommandNames.Usage, "статистика использования API ключа");
+        if (isUsageAvailable)
+        {
+            AppendCommand(builder, CommandNames.Usage, "статистика использования API ключа");
+        }
+
         AppendCommand(builder, CommandNames.SetChatPrompt,
             $"модифицирует системный промпт по-умолчанию (для всего чата) произвольным образом (например: `{CommandNames.SetChatPrompt} общайся на древнерусском`). Только для администраторов чата");
         AppendCommand(builder, CommandNames.ResetChatPrompt, "сбрасывает системный промпт по-умолчанию (для всего чата) на стандартный. Только для администраторов чата");

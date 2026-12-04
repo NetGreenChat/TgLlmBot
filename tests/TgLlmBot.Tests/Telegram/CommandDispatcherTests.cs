@@ -108,7 +108,6 @@ public sealed class CommandDispatcherTests : IDisposable
     [InlineData("!ping")]
     [InlineData("!repo")]
     [InlineData("!model")]
-    [InlineData("!usage")]
     [InlineData("!chat_role_show")]
     [InlineData("!personal_role_show")]
     [InlineData("!sticker balzac")]
@@ -338,6 +337,44 @@ public sealed class CommandDispatcherTests : IDisposable
         var help = Assert.Single(_bot.SentTexts);
         Assert.Contains("`!set_limit off`", help, StringComparison.Ordinal);
         Assert.Contains("`!set_chat_limit off`", help, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Usage_WhenLlmIsNotPaid_IsNeitherACommandNorInHelp()
+    {
+        await _bot.DispatchAsync(TestMessages.Text("!usage"));
+        Assert.Empty(_bot.Api.Calls);
+
+        await _bot.DispatchAsync(TestMessages.Text("!help"));
+        Assert.DoesNotContain("!usage", Assert.Single(_bot.SentTexts), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Usage_WhenLlmIsPaid_RepliesWithStatsAndStoresReply()
+    {
+        using var bot = new BotHarness(isLlmPaid: true);
+        bot.KeyUsage.Stats = new(2.5m, null, null);
+
+        await bot.DispatchAsync(TestMessages.Text("!usage"));
+        await bot.DispatchAsync(TestMessages.Text("!help"));
+
+        Assert.Equal(
+            "Лимит (текущий): не задан\nОсталось (от текущего лимита): без ограничений\nИспользовано (за всё время): 2.500 USD",
+            bot.SentTexts[0],
+            ignoreLineEndingDifferences: true);
+        Assert.Contains("`!usage`", bot.SentTexts[1], StringComparison.Ordinal);
+        Assert.Equal(2, bot.Storage.Stored.Count(static x => x.From?.Id == FakeBotApi.BotId));
+    }
+
+    [Fact]
+    public async Task Usage_Failure_RepliesWithExceptionText()
+    {
+        using var bot = new BotHarness(isLlmPaid: true);
+        bot.KeyUsage.FailWith = new TimeoutException("The key info request timed out after 15 s.");
+
+        await bot.DispatchAsync(TestMessages.Text("!usage"));
+
+        Assert.Equal(["The key info request timed out after 15 s."], bot.SentTexts);
     }
 
     [Fact]
