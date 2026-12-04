@@ -6,6 +6,15 @@ using Microsoft.Extensions.Logging;
 
 namespace TgLlmBot.Services.Media;
 
+/// <summary>
+///     Следит за тем, когда альбом приехал целиком.
+/// </summary>
+/// <remarks>
+///     Всё время здесь считается по монотонным часам (<see cref="TimeProvider.GetTimestamp" />),
+///     а не по настенным: на Raspberry Pi без RTC часы шагают при синхронизации NTP. Шаг назад
+///     на час по настенным часам повесил бы воркер чата на час ожидания, шаг вперёд - объявил бы
+///     альбом собранным, не дождавшись ни одной части.
+/// </remarks>
 public partial class DefaultMediaGroupTracker : IMediaGroupTracker
 {
     /// <summary>
@@ -52,9 +61,9 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
     private readonly ConcurrentDictionary<(long ChatId, string MediaGroupId), MediaGroupState> _mediaGroups = new();
 
     /// <summary>
-    ///     Альбомы, по которым запрос к LLM уже запускали.
+    ///     Альбомы, по которым запрос к LLM уже запускали, - с моментом запуска по монотонным часам.
     /// </summary>
-    private readonly ConcurrentDictionary<(long ChatId, string MediaGroupId), DateTimeOffset> _llmRequestStarted = new();
+    private readonly ConcurrentDictionary<(long ChatId, string MediaGroupId), long> _llmRequestStarted = new();
 
     private readonly ILogger<DefaultMediaGroupTracker> _logger;
     private readonly TimeProvider _timeProvider;
@@ -77,7 +86,7 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
         }
 
         var state = _mediaGroups.GetOrAdd((chatId, mediaGroupId), static _ => new MediaGroupState());
-        state.RegisterPart(_timeProvider.GetUtcNow());
+        state.RegisterPart(_timeProvider.GetTimestamp());
         PruneIfNeeded();
     }
 
@@ -90,7 +99,7 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
         }
 
         var key = (chatId, mediaGroupId);
-        var giveUpAt = _timeProvider.GetUtcNow() + MaxWait;
+        var startedAt = _timeProvider.GetTimestamp();
         while (_mediaGroups.TryGetValue(key, out var state))
         {
             // Группа набралась целиком - досиживать тишину незачем
@@ -100,22 +109,28 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
                 break;
             }
 
-            var idle = _timeProvider.GetUtcNow() - state.LastArrival;
+            var idle = _timeProvider.GetElapsedTime(state.LastArrivalTimestamp);
             if (idle >= SettleDelay)
             {
                 break;
             }
 
-            if (_timeProvider.GetUtcNow() >= giveUpAt)
+            var remaining = MaxWait - _timeProvider.GetElapsedTime(startedAt);
+            if (remaining <= TimeSpan.Zero)
             {
                 Log.SettleTimedOut(_logger, chatId, mediaGroupId, MaxWait.TotalSeconds);
                 break;
             }
 
+            // Ждём не дольше, чем осталось до тишины и до потолка ожидания. Зажим в
+            // [0, min(SettleDelay, остаток MaxWait)] - страховка: какие бы ни были часы, ожидание
+            // не уйдёт ни в минус, ни за пределы MaxWait
+            var delay = Clamp(SettleDelay - idle, TimeSpan.Zero, Min(SettleDelay, remaining));
+
             // Просыпаемся не только по таймеру тишины, но и сразу, как только приехала последняя
             // возможная часть: иначе проверка на MaxAlbumParts дожидалась бы конца дебаунса
             // и не экономила ничего
-            var settled = Task.Delay(SettleDelay - idle, _timeProvider, cancellationToken);
+            var settled = Task.Delay(delay, _timeProvider, cancellationToken);
             await Task.WhenAny(settled, state.IsFull).ConfigureAwait(false);
 
             // Task.WhenAny отмену глотает, а наверх её отдать надо: на остановке приложения
@@ -133,22 +148,20 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
             return true;
         }
 
-        return _llmRequestStarted.TryAdd((chatId, mediaGroupId), _timeProvider.GetUtcNow());
+        return _llmRequestStarted.TryAdd((chatId, mediaGroupId), _timeProvider.GetTimestamp());
     }
 
     private void PruneIfNeeded()
     {
-        var staleBefore = _timeProvider.GetUtcNow() - StaleEntryAge;
-        Prune(_mediaGroups, static x => x.LastArrival, staleBefore);
+        Prune(_mediaGroups, static x => x.LastArrivalTimestamp);
         // Отметки о запущенных запросах живут дольше самих альбомов: часть альбома может доехать
         // с заметным опозданием, и до этого момента её нельзя считать поводом ответить ещё раз
-        Prune(_llmRequestStarted, static x => x, staleBefore);
+        Prune(_llmRequestStarted, static x => x);
     }
 
-    private static void Prune<TValue>(
+    private void Prune<TValue>(
         ConcurrentDictionary<(long ChatId, string MediaGroupId), TValue> entries,
-        Func<TValue, DateTimeOffset> timestampSelector,
-        DateTimeOffset staleBefore)
+        Func<TValue, long> timestampSelector)
     {
         if (entries.Count <= PruneThreshold)
         {
@@ -157,11 +170,26 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
 
         foreach (var (key, value) in entries.ToArray())
         {
-            if (timestampSelector(value) < staleBefore)
+            if (_timeProvider.GetElapsedTime(timestampSelector(value)) > StaleEntryAge)
             {
                 entries.TryRemove(key, out _);
             }
         }
+    }
+
+    private static TimeSpan Clamp(TimeSpan value, TimeSpan min, TimeSpan max)
+    {
+        if (value < min)
+        {
+            return min;
+        }
+
+        return value > max ? max : value;
+    }
+
+    private static TimeSpan Min(TimeSpan left, TimeSpan right)
+    {
+        return left < right ? left : right;
     }
 
     /// <summary>
@@ -172,13 +200,13 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
     {
         private readonly TaskCompletionSource _isFull = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private long _lastArrivalUtcTicks;
+        private long _lastArrivalTimestamp;
         private int _partsCount;
 
         /// <summary>
-        ///     Момент прихода последней известной части.
+        ///     Момент прихода последней известной части по монотонным часам.
         /// </summary>
-        public DateTimeOffset LastArrival => new(Interlocked.Read(ref _lastArrivalUtcTicks), TimeSpan.Zero);
+        public long LastArrivalTimestamp => Interlocked.Read(ref _lastArrivalTimestamp);
 
         /// <summary>
         ///     Завершается, когда в группе набралось <see cref="MaxAlbumParts" /> частей - больше
@@ -186,11 +214,10 @@ public partial class DefaultMediaGroupTracker : IMediaGroupTracker
         /// </summary>
         public Task IsFull => _isFull.Task;
 
-        public void RegisterPart(DateTimeOffset arrivedAt)
+        public void RegisterPart(long arrivedAtTimestamp)
         {
-            // Тики, а не DateTimeOffset: запись идёт из потока, разгребающего апдейты, а чтение -
-            // из воркера чата, и рвать 12-байтовое значение между ними не хочется
-            Interlocked.Exchange(ref _lastArrivalUtcTicks, arrivedAt.UtcTicks);
+            // Запись идёт из потока, разгребающего апдейты, а чтение - из воркера чата
+            Interlocked.Exchange(ref _lastArrivalTimestamp, arrivedAtTimestamp);
             if (Interlocked.Increment(ref _partsCount) >= MaxAlbumParts)
             {
                 _isFull.TrySetResult();
