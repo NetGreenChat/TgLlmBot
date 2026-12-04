@@ -10,7 +10,7 @@ using Microsoft.Extensions.Options;
 
 namespace TgLlmBot.Extensions.Configuration;
 
-internal static class TypedConfigurationExtensions
+public static class TypedConfigurationExtensions
 {
     [SuppressMessage("Style", "IDE0063:Use simple \'using\' statement")]
     [SuppressMessage("ReSharper", "ConvertToUsingDeclaration")]

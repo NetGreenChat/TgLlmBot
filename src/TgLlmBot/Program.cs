@@ -180,7 +180,13 @@ public partial class Program
             options.UseUtcTimestamp = true;
             options.TimestampFormat = "[yyyy-MM-dd HH:mm:ss] ";
         });
-        builder.Configuration.AddUserSecrets(typeof(Program).Assembly, true);
+        // User secrets не должны перебивать переменные окружения и командную строку. В Development
+        // их уже подключил CreateApplicationBuilder - сразу за appsettings, раньше env и CLI;
+        // в остальных окружениях подключаем на то же место, а не в конец цепочки
+        if (!builder.Environment.IsDevelopment())
+        {
+            builder.Configuration.AddUserSecretsBeforeEnvironment(typeof(Program).Assembly);
+        }
 
         var config = builder.Configuration
             .GetTypedConfigurationFromOptions<ApplicationOptions, ApplicationConfiguration>(static x =>

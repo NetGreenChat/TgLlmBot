@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using TgLlmBot.Configuration.Options.Validation;
 
 namespace TgLlmBot.Configuration.Options.Llm;
 
@@ -15,10 +16,12 @@ public class LlmOptions
 
     [Required]
     [MaxLength(10000)]
+    [NotPlaceholder]
     public string ApiKey { get; set; } = default!;
 
     [Required]
     [MaxLength(10000)]
+    [NotPlaceholder]
     public string Model { get; set; } = default!;
 
     [Required]
