@@ -668,6 +668,51 @@ public class TelegramMarkdownConverterTests
         }
     }
 
+    // ---- Не больше 100 сущностей в части ----
+
+    [Fact]
+    public void Parts_ManyInlineCodes_AreSplitBeforeTelegramDropsEntities()
+    {
+        var codes = Enumerable.Range(1, 250).Select(static i => string.Create(CultureInfo.InvariantCulture, $"c{i}")).ToArray();
+        var markdown = "Команды: " + string.Join(", ", codes.Select(static code => "`" + code + "`")) + ".";
+
+        // Каждая часть проверяется в ConversionAssert: не больше 100 сущностей так, как их отправит tdlib
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count >= 3);
+        var shownCodes = parts.SelectMany(static part => part.Entities.Where(static entity => entity.Type == TelegramParsedEntityType.Code).Select(entity => part.Text.Substring(entity.Offset, entity.Length)));
+        Assert.Equal(codes, shownCodes);
+        // Режется по лимиту сущностей, а не намного раньше
+        Assert.True(TelegramSentEntities.Count(parts[0].Entities) > 90);
+    }
+
+    [Fact]
+    public void Parts_ListWithManyLinks_KeepEveryLink()
+    {
+        // Три сущности на короткий пункт: по длине в часть влезло бы около 60 пунктов, по числу сущностей - 33
+        var markdown = string.Join('\n', Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"- **П{i}:** [д{i}](https://e.x/{i}) и `k{i}`")));
+
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count >= 5);
+        var links = parts.SelectMany(static part => part.Entities.Where(static entity => entity.Type == TelegramParsedEntityType.TextUrl)).Select(static entity => entity.Argument).ToList();
+        Assert.Equal(Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"https://e.x/{i}")), links);
+        // Части режутся между пунктами
+        Assert.All(parts, static part => Assert.StartsWith("• П", part.Text, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Parts_NestedStyles_AreCountedAsTelegramSplitsThem()
+    {
+        // Курсив внутри жирного: tdlib режет жирный на два куска, сущностей уходит больше, чем написано
+        var markdown = string.Join(' ', Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"**жирный _курсив {i}_ ещё**")));
+
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count > 1);
+        Assert.Equal(150, parts.Sum(static part => part.Entities.Count(static entity => entity.Type == TelegramParsedEntityType.Italic)));
+    }
+
     // ---- Неизвестное выделение показывается как написано ----
 
     [Fact]

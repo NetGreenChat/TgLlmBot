@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Text;
 
 namespace TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
@@ -22,6 +23,10 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
 ///             и открываются в начале заново, а цитата продолжается с <c>&gt;</c> в начале фрагмента.
 ///         </item>
 ///     </list>
+///     Заодно считается, сколько сущностей сообщения дойдёт до сервера Telegram: tdlib приводит их к своему виду
+///     (fix_entities, split_entities) и отправляет не больше 100, а лишние молча отбрасывает. Ссылки, код и цитаты
+///     идут по одной. Жирный, курсив, подчёркивание, зачёркивание и спойлер режутся на куски: по коду (на коде их нет),
+///     а там, где начинается кусок другого такого стиля, - каждый уже идущий кусок; соседние куски одного стиля склеиваются.
 /// </remarks>
 internal static class MarkdownV2Serializer
 {
@@ -35,17 +40,20 @@ internal static class MarkdownV2Serializer
         ArgumentNullException.ThrowIfNull(text);
         var start = text.SkipLeadingWhitespace(0);
         var end = text.TrimEnd(start, text.Length);
-        return Serialize(text, start, end, int.MaxValue) ?? string.Empty;
+        return Serialize(text, start, end, int.MaxValue, int.MaxValue) ?? string.Empty;
     }
 
     /// <summary>
     ///     Записывает фрагмент [<paramref name="start" />, <paramref name="end" />) видимого текста как отдельное сообщение.
     /// </summary>
-    /// <returns>Текст в MarkdownV2 или <see langword="null" />, если он получается длиннее <paramref name="budget" />.</returns>
-    public static string? Serialize(FormattedText text, int start, int end, int budget)
+    /// <returns>
+    ///     Текст в MarkdownV2 или <see langword="null" />, если он получается длиннее <paramref name="budget" /> или в нём
+    ///     больше <paramref name="maxEntities" /> сущностей (в том виде, в каком их отправит tdlib).
+    /// </returns>
+    public static string? Serialize(FormattedText text, int start, int end, int budget, int maxEntities)
     {
         ArgumentNullException.ThrowIfNull(text);
-        var writer = new Writer(text, start, end, budget);
+        var writer = new Writer(text, start, end, budget, maxEntities);
         return writer.Write();
     }
 
@@ -143,19 +151,23 @@ internal static class MarkdownV2Serializer
     {
         private readonly int _budget;
         private readonly int _end;
+        private readonly int _maxEntities;
         private readonly List<TelegramEntity> _opening = [];
         private readonly StringBuilder _output;
         private readonly List<(TelegramEntity Entity, int End)> _stack = [];
         private readonly int _start;
         private readonly FormattedText _text;
+        private int _entityCount;
         private bool _lastWasUnderscoreMarker;
+        private int _splittableMask;
 
-        public Writer(FormattedText text, int start, int end, int budget)
+        public Writer(FormattedText text, int start, int end, int budget, int maxEntities)
         {
             _text = text;
             _start = start;
             _end = end;
             _budget = budget;
+            _maxEntities = maxEntities;
             _output = new((int) Math.Min((long) budget, ((long) (end - start) * 2) + 64));
         }
 
@@ -167,10 +179,12 @@ internal static class MarkdownV2Serializer
             var next = _text.FindFirstEntityStartingAtOrAfter(_start);
             for (var i = _start;; i++)
             {
+                var stackChanged = false;
                 while (_stack.Count > 0 && _stack[^1].End <= i)
                 {
                     AppendMarker(GetClosingMarker(_stack[^1].Entity));
                     _stack.RemoveAt(_stack.Count - 1);
+                    stackChanged = true;
                 }
 
                 if (i >= _end)
@@ -203,6 +217,20 @@ internal static class MarkdownV2Serializer
                 {
                     AppendMarker(GetOpeningMarker(entity));
                     _stack.Add((entity, Math.Min(entity.End, _end)));
+                    stackChanged = true;
+                    if (!IsSplittable(entity.Type))
+                    {
+                        _entityCount++;
+                    }
+                }
+
+                if (stackChanged)
+                {
+                    CountSplittablePieces();
+                    if (_entityCount > _maxEntities)
+                    {
+                        return null;
+                    }
                 }
 
                 AppendEscaped(_output, source[i], IsInsideCode());
@@ -214,6 +242,43 @@ internal static class MarkdownV2Serializer
             }
 
             return _output.Length <= _budget ? _output.ToString() : null;
+        }
+
+        private static bool IsSplittable(TelegramEntityType type)
+        {
+            return type is TelegramEntityType.Bold or TelegramEntityType.Italic or TelegramEntityType.Underline or TelegramEntityType.Strikethrough
+                or TelegramEntityType.Spoiler;
+        }
+
+        /// <summary>
+        ///     Считает куски жирного, курсива и прочих разрезаемых стилей так, как их отправит tdlib. Стили, действующие
+        ///     на текущем символе (на коде - ни один), сравниваются с действовавшими на предыдущем: стиль, который здесь
+        ///     появился, - новый кусок, и если такой есть, каждый продолжающийся стиль тоже начинает здесь новый кусок.
+        /// </summary>
+        private void CountSplittablePieces()
+        {
+            var mask = 0;
+            foreach (var (entity, _) in _stack)
+            {
+                if (entity.Type is TelegramEntityType.Code or TelegramEntityType.Pre)
+                {
+                    mask = 0;
+                    break;
+                }
+
+                if (IsSplittable(entity.Type))
+                {
+                    mask |= 1 << (int) entity.Type;
+                }
+            }
+
+            var started = mask & ~_splittableMask;
+            if (started != 0)
+            {
+                _entityCount += BitOperations.PopCount((uint) started) + BitOperations.PopCount((uint) (mask & _splittableMask));
+            }
+
+            _splittableMask = mask;
         }
 
         private bool NeedsQuotePrefix()

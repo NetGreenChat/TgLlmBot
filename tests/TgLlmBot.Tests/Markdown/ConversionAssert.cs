@@ -55,7 +55,7 @@ internal static partial class ConversionAssert
 
     /// <summary>
     ///     Конвертирует в части и проверяет каждую: корректный MarkdownV2 с видимым текстом, не длиннее лимита,
-    ///     со всеми ссылками и спойлерами.
+    ///     без сущностей, которые Telegram отбросил бы сверх своих 100, и со всеми ссылками и спойлерами.
     /// </summary>
     public static IReadOnlyList<TelegramParseResult> Parts(string markdown, int limit = DefaultLimit)
     {
@@ -75,6 +75,10 @@ internal static partial class ConversionAssert
             Assert.True(part.Length <= Math.Min(limit, TelegramLimit), string.Create(CultureInfo.InvariantCulture, $"Часть длиннее лимита {limit}: {part.Length}\n{part}"));
             var result = TelegramMarkdownV2.Validate(part);
             Assert.True(result.Ok, $"Telegram отверг бы часть: {result.Error}\n{part}");
+            var entityCount = TelegramSentEntities.Count(result.Entities);
+            Assert.True(
+                entityCount <= TelegramSentEntities.MaxCount,
+                string.Create(CultureInfo.InvariantCulture, $"В части {entityCount} сущностей, Telegram сохранит только {TelegramSentEntities.MaxCount}\n{part}"));
             AssertLinksAndSpoilersKept(result, part);
             results.Add(result);
         }
