@@ -2,106 +2,101 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Net;
 using System.Text;
-using System.Text.RegularExpressions;
+using Markdig.Extensions.Alerts;
 using Markdig.Extensions.Tables;
+using Markdig.Extensions.TaskLists;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
-using TgLlmBot.Services.Telegram.Markdown.Internal.Extensions.Spoiler;
+using TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
+using TgLlmBot.Services.Telegram.Markdown.Internal.Html;
 
 namespace TgLlmBot.Services.Telegram.Markdown.Internal;
 
-public sealed class TelegramMarkdownRenderer
+/// <summary>
+///     Превращает документ Markdig в <see cref="FormattedText" /> - видимый текст с сущностями Telegram.
+///     Синтаксис MarkdownV2 и экранирование здесь не нужны: ими занимается <see cref="MarkdownV2Serializer" />.
+/// </summary>
+/// <remarks>
+///     Как отображается то, чего в Telegram нет:
+///     <list type="bullet">
+///         <item>заголовок - жирным абзацем;</item>
+///         <item>список - строками с маркером (<c>•</c>, номер, <c>- [x]</c> для чек-листа), вложенный - с отступом;</item>
+///         <item>таблица - блоком кода, ячейки через <c>|</c>;</item>
+///         <item>горизонтальная линия - <c>---</c>;</item>
+///         <item>картинка - ссылкой с альтернативным текстом;</item>
+///         <item>HTML - теги форматирования превращаются в сущности, остальные теги отбрасываются, текст остаётся.</item>
+///     </list>
+/// </remarks>
+internal sealed class TelegramMarkdownRenderer
 {
-    private static readonly FrozenSet<char> SpecialChars = new HashSet<char>
+    private const string BulletMarker = "•";
+    private const string ContinuationIndent = "  ";
+    private const string ThematicBreakText = "---";
+    private const int MaxBreakPriority = 999;
+    private const int MaxLanguageLength = 32;
+
+    private static readonly FrozenSet<string> BlockLevelHtmlTags = new[]
     {
-        '_',
-        '*',
-        '[',
-        ']',
-        '(',
-        ')',
-        '~',
-        '`',
-        '>',
-        '#',
-        '+',
-        '-',
-        '=',
-        '|',
-        '{',
-        '}',
-        '.',
-        '!'
-    }.ToFrozenSet();
+        "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "nav", "ol", "p", "pre", "section", "summary", "table",
+        "tbody", "tfoot", "thead", "tr", "ul"
+    }.ToFrozenSet(StringComparer.Ordinal);
 
-    private readonly StringBuilder _output = new();
-
-    public string Render(MarkdownDocument document)
+    private static readonly FrozenSet<string> VoidHtmlTags = new[]
     {
-        ArgumentNullException.ThrowIfNull(document);
-        _output.Clear();
-        foreach (var block in document)
-        {
-            RenderBlock(block);
-        }
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"
+    }.ToFrozenSet(StringComparer.Ordinal);
 
-        return _output.ToString().Trim();
+    private readonly FormattedTextBuilder _builder = new();
+    private readonly List<(string Name, EntityHandle Handle)> _openHtmlTags = [];
+    private bool _htmlSpacePending;
+
+    private TelegramMarkdownRenderer()
+    {
     }
 
-    public string[] RenderParted(MarkdownDocument document, int partLengthLimit)
+    /// <summary>
+    ///     Отрисовывает документ.
+    /// </summary>
+    public static FormattedText Render(MarkdownDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
-        _output.Clear();
-
-        // Render each top-level block independently
-        var renderedBlocks = new List<string>();
-        foreach (var block in document)
-        {
-            var startLen = _output.Length;
-            RenderBlock(block);
-            var blockText = _output.ToString(startLen, _output.Length - startLen);
-            renderedBlocks.Add(blockText);
-        }
-
-        // Merge blocks into parts respecting the length limit
-        var results = new List<string>();
-        var currentPart = new StringBuilder();
-
-        foreach (var blockText in renderedBlocks)
-        {
-            if (currentPart.Length == 0)
-            {
-                currentPart.Append(blockText);
-            }
-            else if (currentPart.Length + blockText.Length <= partLengthLimit)
-            {
-                currentPart.Append(blockText);
-            }
-            else
-            {
-                var trimmed = currentPart.ToString().Trim();
-                if (!string.IsNullOrWhiteSpace(trimmed))
-                {
-                    results.Add(trimmed);
-                }
-
-                currentPart.Clear();
-                currentPart.Append(blockText);
-            }
-        }
-
-        // Finalize last part
-        var lastTrimmed = currentPart.ToString().Trim();
-        if (!string.IsNullOrWhiteSpace(lastTrimmed))
-        {
-            results.Add(lastTrimmed);
-        }
-
-        return results.ToArray();
+        var renderer = new TelegramMarkdownRenderer();
+        renderer.RenderBlocks(document, 0, 2);
+        return renderer._builder.Build();
     }
 
-    private void RenderBlock(Block block)
+    private static int NextPriority(int priority)
+    {
+        return Math.Min(priority + 1, MaxBreakPriority);
+    }
+
+    /// <summary>
+    ///     Отрисовывает дочерние блоки, разделяя их <paramref name="newLinesBetween" /> переводами строки.
+    /// </summary>
+    private void RenderBlocks(ContainerBlock container, int priority, int newLinesBetween)
+    {
+        var first = true;
+        foreach (var block in container)
+        {
+            if (!first)
+            {
+                _builder.RequestNewLines(newLinesBetween);
+            }
+
+            _builder.RequestBreak(priority);
+            var before = _builder.Length;
+            RenderBlock(block, priority);
+            if (_builder.Length != before)
+            {
+                first = false;
+            }
+        }
+    }
+
+    private void RenderBlock(Block block, int priority)
     {
         switch (block)
         {
@@ -109,357 +104,274 @@ public sealed class TelegramMarkdownRenderer
                 RenderHeading(heading);
                 break;
             case ParagraphBlock paragraph:
-                RenderParagraph(paragraph);
+                RenderLeafInlines(paragraph);
                 break;
             case ListBlock list:
-                RenderList(list);
+                RenderList(list, priority);
                 break;
             case QuoteBlock quote:
-                RenderQuote(quote);
+                RenderQuote(quote, priority);
                 break;
             case CodeBlock code:
-                RenderCodeBlock(code);
+                RenderCode(code);
                 break;
             case Table table:
                 RenderTable(table);
                 break;
             case ThematicBreakBlock:
-                _output.AppendLine("\n\\-\\-\\-\n");
+                _builder.Append(ThematicBreakText);
                 break;
             case HtmlBlock html:
                 RenderHtmlBlock(html);
                 break;
-            default:
-                // For other block types, try to extract and render any inline content
-                if (block is ContainerBlock container)
-                {
-                    foreach (var child in container)
-                    {
-                        RenderBlock(child);
-                    }
-                }
-
+            case LinkReferenceDefinitionGroup:
+            case LinkReferenceDefinition:
+                // Определения ссылок невидимы: их URL уже подставлены в сами ссылки
+                break;
+            case ContainerBlock container:
+                RenderBlocks(container, NextPriority(priority), 2);
+                break;
+            case LeafBlock leaf:
+                RenderUnknownLeaf(leaf);
                 break;
         }
     }
 
     private void RenderHeading(HeadingBlock heading)
     {
-        // Telegram doesn't support headers, so we'll make them bold
-        _output.Append('*');
-        if (heading.Inline != null)
-        {
-            foreach (var inline in heading.Inline)
-            {
-                RenderInline(inline);
-            }
-        }
-
-        _output.AppendLine("*\n");
+        // В Telegram нет заголовков - делаем абзац жирным. Жирное внутри заголовка так и остаётся жирным
+        var bold = _builder.Open(TelegramEntityType.Bold);
+        RenderInlines(heading.Inline);
+        CloseHtmlTags();
+        _builder.Close(bold);
     }
 
-    private void RenderParagraph(ParagraphBlock paragraph)
+    private void RenderLeafInlines(LeafBlock leaf)
     {
-        if (paragraph.Inline != null)
-        {
-            foreach (var inline in paragraph.Inline)
-            {
-                RenderInline(inline);
-            }
-        }
-
-        _output.AppendLine("\n");
+        RenderInlines(leaf.Inline);
+        CloseHtmlTags();
     }
 
-    private void RenderList(ListBlock list)
+    private void RenderUnknownLeaf(LeafBlock leaf)
     {
-        foreach (var listItemBlock in list)
+        if (leaf.Inline is not null)
         {
-            var item = (ListItemBlock) listItemBlock;
-            // Check if this is a task list item
-            var isTaskList = false;
-            var checkboxText = string.Empty;
-            var remainingText = string.Empty;
-
-            if (!list.IsOrdered && item.Count > 0 && item[0] is ParagraphBlock firstPara && firstPara.Inline != null)
-            {
-                // Check if the first inline element is a TaskList
-                var firstInline = firstPara.Inline.FirstChild;
-                if (firstInline != null && firstInline.GetType().Name == "TaskList")
-                {
-                    isTaskList = true;
-
-                    // Get the task list state using reflection
-                    var checkedProperty = firstInline.GetType().GetProperty("Checked");
-                    var isChecked = checkedProperty != null && checkedProperty.GetValue(firstInline) is bool checkedValue && checkedValue;
-
-                    checkboxText = isChecked ? @"\[x\] " : @"\[ \] ";
-
-                    // Get the remaining text from the second inline element (LiteralInline)
-                    var secondInline = firstInline.NextSibling;
-                    if (secondInline is LiteralInline literal)
-                    {
-                        remainingText = literal.Content.ToString();
-                    }
-                }
-            }
-
-            if (list.IsOrdered)
-            {
-                _output.Append(CultureInfo.InvariantCulture, $"{item.Order}\\. ");
-            }
-            else if (isTaskList)
-            {
-                _output.Append(CultureInfo.InvariantCulture, $"\\- {checkboxText}");
-            }
-            else
-            {
-                _output.Append("• ");
-            }
-
-            if (isTaskList)
-            {
-                // For task lists, just output the remaining text after checkbox
-                _output.Append(EscapeText(remainingText));
-            }
-            else
-            {
-                // For regular lists, render all blocks normally
-                var isFirstBlock = true;
-                foreach (var block in item)
-                {
-                    if (block is ParagraphBlock para)
-                    {
-                        if (para.Inline != null)
-                        {
-                            foreach (var inline in para.Inline)
-                            {
-                                RenderInline(inline);
-                            }
-                        }
-                    }
-                    else if (block is ListBlock nestedList)
-                    {
-                        // Add a line break before nested lists but no extra line
-                        _output.AppendLine();
-                        var nestedContent = RenderListDirectly(nestedList, "  ");
-                        // Remove the trailing newline from nested content to avoid double spacing
-                        _output.Append(nestedContent.TrimEnd());
-                    }
-                    else
-                    {
-                        // Add line break before non-paragraph blocks (like quotes) if this is not the first block
-                        if (!isFirstBlock)
-                        {
-                            _output.AppendLine();
-                        }
-
-                        RenderBlock(block);
-                    }
-
-                    isFirstBlock = false;
-                }
-            }
-
-            _output.AppendLine();
+            RenderLeafInlines(leaf);
         }
-
-        _output.AppendLine();
+        else if (leaf.Lines.Count > 0)
+        {
+            _builder.Append(leaf.Lines.ToString());
+        }
     }
 
-    private static string RenderListDirectly(ListBlock list, string indent)
+    private void RenderList(ListBlock list, int priority)
     {
-        var nestedOutput = new StringBuilder();
-        foreach (var listItemBlock in list)
+        var itemPriority = NextPriority(priority);
+        var number = GetStartNumber(list);
+        foreach (var block in list)
         {
-            var item = (ListItemBlock) listItemBlock;
-            // Check if this is a task list item
-            var isTaskList = false;
-            var checkboxText = string.Empty;
-            var remainingText = string.Empty;
-
-            if (!list.IsOrdered && item.Count > 0 && item[0] is ParagraphBlock firstPara && firstPara.Inline != null)
+            if (block is not ListItemBlock item)
             {
-                // Check if the first inline element is a TaskList
-                var firstInline = firstPara.Inline.FirstChild;
-                if (firstInline != null && firstInline.GetType().Name == "TaskList")
-                {
-                    isTaskList = true;
-
-                    // Get the task list state using reflection
-                    var checkedProperty = firstInline.GetType().GetProperty("Checked");
-                    var isChecked = checkedProperty != null && checkedProperty.GetValue(firstInline) is bool checkedValue && checkedValue;
-
-                    checkboxText = isChecked ? @"\[x\] " : @"\[ \] ";
-
-                    // Get the remaining text from the second inline element (LiteralInline)
-                    var secondInline = firstInline.NextSibling;
-                    if (secondInline is LiteralInline literal)
-                    {
-                        remainingText = literal.Content.ToString();
-                    }
-                }
+                continue;
             }
 
-            if (list.IsOrdered)
-            {
-                nestedOutput.Append(CultureInfo.InvariantCulture, $"{indent}{item.Order}\\. ");
-            }
-            else if (isTaskList)
-            {
-                nestedOutput.Append(CultureInfo.InvariantCulture, $"{indent}\\- {checkboxText}");
-            }
-            else
-            {
-                nestedOutput.Append(CultureInfo.InvariantCulture, $"{indent}• ");
-            }
-
-            if (isTaskList)
-            {
-                // For task lists, just output the remaining text after checkbox
-                nestedOutput.Append(EscapeText(remainingText));
-            }
-            else
-            {
-                // For regular lists, render all blocks normally
-                foreach (var block in item)
-                {
-                    if (block is ParagraphBlock para)
-                    {
-                        if (para.Inline != null)
-                        {
-                            foreach (var inline in para.Inline)
-                            {
-                                var inlineRenderer = new TelegramMarkdownRenderer();
-                                inlineRenderer.RenderInline(inline);
-                                nestedOutput.Append(inlineRenderer._output);
-                            }
-                        }
-                    }
-                    else if (block is ListBlock nestedList)
-                    {
-                        nestedOutput.AppendLine();
-                        var nestedListContent = RenderListDirectly(nestedList, indent + "  ");
-                        nestedOutput.Append(nestedListContent.TrimEnd());
-                    }
-                }
-            }
-
-            nestedOutput.AppendLine();
+            _builder.RequestNewLines(1);
+            _builder.RequestBreak(itemPriority);
+            RenderListItem(item, list.IsOrdered ? number : null, itemPriority);
+            number++;
         }
-
-        return nestedOutput.ToString();
     }
 
-    private void RenderQuote(QuoteBlock quote)
+    /// <summary>
+    ///     Пункт списка: маркер, первый абзац на той же строке, остальные блоки (абзацы, вложенные списки, код, цитаты,
+    ///     таблицы) - каждый с новой строки. Строки внутри пункта получают отступ, вложенный список - ещё один.
+    /// </summary>
+    private void RenderListItem(ListItemBlock item, int? number, int priority)
     {
-        foreach (var block in quote)
+        var task = FindLeadingTaskList(item);
+        string marker;
+        if (number is { } value)
         {
-            if (block is ParagraphBlock para)
-            {
-                // Collect all the text from this paragraph first
-                var paraRenderer = new TelegramMarkdownRenderer();
-                if (para.Inline != null)
-                {
-                    foreach (var inline in para.Inline)
-                    {
-                        paraRenderer.RenderInline(inline);
-                    }
-                }
-
-                // Split the content by lines and add > prefix to each
-                var paraContent = paraRenderer._output.ToString().Trim();
-                var lines = paraContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-                foreach (var line in lines)
-                {
-                    _output.AppendLine(">" + line);
-                }
-            }
-            else
-            {
-                // For non-paragraph blocks, render with quote prefix
-                var blockRenderer = new TelegramMarkdownRenderer();
-                blockRenderer.RenderBlock(block);
-                var blockContent = blockRenderer._output.ToString();
-                var lines = blockContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-                foreach (var line in lines)
-                {
-                    _output.AppendLine(">" + line);
-                }
-            }
-        }
-
-        _output.AppendLine();
-    }
-
-    private void RenderCodeBlock(CodeBlock code)
-    {
-        if (code is FencedCodeBlock fenced && !string.IsNullOrEmpty(fenced.Info))
-        {
-            _output.AppendLine(CultureInfo.InvariantCulture, $"```{EscapeCodeContent(fenced.Info)}");
+            marker = value.ToString(CultureInfo.InvariantCulture) + ".";
         }
         else
         {
-            _output.AppendLine("```");
+            marker = task is not null ? "-" : BulletMarker;
         }
 
-        foreach (var line in code.Lines)
+        if (task is not null)
         {
-            _output.AppendLine(EscapeCodeContent(line.ToString() ?? string.Empty));
+            marker += task.Checked ? " [x]" : " [ ]";
         }
 
-        _output.AppendLine("```\n");
+        _builder.Append(marker);
+        var indent = _builder.Indent;
+        _builder.Indent = indent + ContinuationIndent;
+        var childPriority = NextPriority(priority);
+        var first = true;
+        foreach (var block in item)
+        {
+            if (first && block is ParagraphBlock or HeadingBlock)
+            {
+                _builder.Append(' ');
+                if (task is not null && block is ParagraphBlock paragraph)
+                {
+                    RenderTaskParagraph(paragraph, task);
+                }
+                else
+                {
+                    RenderBlock(block, childPriority);
+                }
+            }
+            else
+            {
+                // Цитата и блок кода не могут продолжать строку с маркером: Telegram ждёт '>' и ``` в начале строки
+                _builder.RequestNewLines(1);
+                _builder.RequestBreak(childPriority);
+                RenderBlock(block, childPriority);
+            }
+
+            first = false;
+        }
+
+        _builder.Indent = indent;
+    }
+
+    /// <summary>
+    ///     Чекбокс в начале пункта списка (<c>- [x] текст</c>) или <see langword="null" />.
+    /// </summary>
+    private static TaskList? FindLeadingTaskList(ListItemBlock item)
+    {
+        if (item.Count == 0 || item[0] is not ParagraphBlock paragraph)
+        {
+            return null;
+        }
+
+        return paragraph.Inline?.FirstChild as TaskList;
+    }
+
+    private void RenderTaskParagraph(ParagraphBlock paragraph, TaskList task)
+    {
+        _builder.SkipLeadingSpaces();
+        for (var inline = paragraph.Inline?.FirstChild; inline is not null; inline = inline.NextSibling)
+        {
+            if (!ReferenceEquals(inline, task))
+            {
+                RenderInline(inline);
+            }
+        }
+
+        CloseHtmlTags();
+    }
+
+    private void RenderQuote(QuoteBlock quote, int priority)
+    {
+        var handle = _builder.Open(TelegramEntityType.Blockquote);
+        var indent = _builder.Indent;
+        _builder.Indent = string.Empty;
+        if (quote is AlertBlock alert)
+        {
+            // [!NOTE] и подобные: Markdig убирает метку из текста, возвращаем её заголовком цитаты
+            var kind = alert.Kind.ToString();
+            if (kind.Length > 0)
+            {
+                var bold = _builder.Open(TelegramEntityType.Bold);
+                _builder.Append(char.ToUpperInvariant(kind[0]) + kind[1..].ToLowerInvariant());
+                _builder.Close(bold);
+                _builder.RequestNewLines(1);
+            }
+        }
+
+        RenderBlocks(quote, NextPriority(priority), 2);
+        _builder.Indent = indent;
+        _builder.Close(handle);
+    }
+
+    private void RenderCode(CodeBlock code)
+    {
+        var content = GetCodeText(code);
+        if (content.Length == 0)
+        {
+            return;
+        }
+
+        var language = code is FencedCodeBlock fenced ? SanitizeLanguage(fenced.Info) : null;
+        var handle = _builder.Open(TelegramEntityType.Pre, language);
+        _builder.Append(content);
+        _builder.Close(handle);
     }
 
     private void RenderTable(Table table)
     {
-        // Telegram doesn't support tables, so we'll render as preformatted text
-        _output.AppendLine("```");
-
-        foreach (var row in table)
+        // Таблиц в Telegram нет: показываем моноширинным блоком, ячейки через " | ". Спойлеры в ячейках не разбираются
+        var content = new StringBuilder();
+        foreach (var rowBlock in table)
         {
-            if (row is TableRow tableRow)
+            if (rowBlock is not TableRow row)
             {
-                var cells = new List<string>();
-                foreach (var cell in tableRow)
-                {
-                    if (cell is TableCell tableCell)
-                    {
-                        var cellContent = new StringBuilder();
-                        foreach (var block in tableCell)
-                        {
-                            if (block is ParagraphBlock { Inline: not null } para)
-                            {
-                                foreach (var inline in para.Inline)
-                                {
-                                    cellContent.Append(GetPlainText(inline));
-                                }
-                            }
-                        }
+                continue;
+            }
 
-                        cells.Add(cellContent.ToString());
-                    }
+            var line = new StringBuilder();
+            var firstCell = true;
+            foreach (var cellBlock in row)
+            {
+                if (cellBlock is not TableCell cell)
+                {
+                    continue;
                 }
 
-                _output.AppendLine(EscapeCodeContent(string.Join(" | ", cells)));
+                if (!firstCell)
+                {
+                    line.Append(" | ");
+                }
+
+                var cellText = new StringBuilder();
+                AppendBlockPlainText(cellText, cell);
+                line.Append(cellText.Replace('\n', ' '));
+                firstCell = false;
             }
+
+            if (content.Length > 0)
+            {
+                content.Append('\n');
+            }
+
+            content.Append(line.ToString().TrimEnd());
         }
 
-        _output.AppendLine("```\n");
+        var text = content.ToString();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var handle = _builder.Open(TelegramEntityType.Pre);
+        _builder.Append(text);
+        _builder.Close(handle);
     }
 
     private void RenderHtmlBlock(HtmlBlock html)
     {
-        // Convert simple HTML tags to Telegram markdown
-        var content = html.Lines.ToString();
-        content = Regex.Replace(content, "<b>(.*?)</b>", "*$1*", RegexOptions.IgnoreCase);
-        content = Regex.Replace(content, "<i>(.*?)</i>", "_$1_", RegexOptions.IgnoreCase);
-        content = Regex.Replace(content, "<u>(.*?)</u>", "__$1__", RegexOptions.IgnoreCase);
-        content = Regex.Replace(content, "<s>(.*?)</s>", "~$1~", RegexOptions.IgnoreCase);
-        content = Regex.Replace(content, "<code>(.*?)</code>", "`$1`", RegexOptions.IgnoreCase);
-        content = Regex.Replace(content, "<[^>]+>", string.Empty, RegexOptions.IgnoreCase); // Remove other HTML tags
+        if (html.Lines.Count > 0)
+        {
+            RenderHtml(html.Lines.ToString());
+        }
 
-        _output.AppendLine(EscapeText(content) + "\n");
+        CloseHtmlTags();
+    }
+
+    private void RenderInlines(ContainerInline? container)
+    {
+        if (container is null)
+        {
+            return;
+        }
+
+        for (var inline = container.FirstChild; inline is not null; inline = inline.NextSibling)
+        {
+            RenderInline(inline);
+        }
     }
 
     private void RenderInline(Inline inline)
@@ -467,7 +379,17 @@ public sealed class TelegramMarkdownRenderer
         switch (inline)
         {
             case LiteralInline literal:
-                _output.Append(EscapeText(literal.Content.ToString()));
+                _builder.Append(literal.Content.AsSpan());
+                break;
+            case HtmlEntityInline entity:
+                // &amp; &lt; &nbsp; &copy; &#8212; - уже раскодированы Markdig
+                _builder.Append(entity.Transcoded.AsSpan());
+                break;
+            case CodeInline code:
+                RenderInlineCode(code.Content);
+                break;
+            case LineBreakInline:
+                _builder.Append('\n');
                 break;
             case EmphasisInline emphasis:
                 RenderEmphasis(emphasis);
@@ -475,225 +397,511 @@ public sealed class TelegramMarkdownRenderer
             case LinkInline link:
                 RenderLink(link);
                 break;
-            case CodeInline code:
-                _output.Append(CultureInfo.InvariantCulture, $"`{EscapeCodeContent(code.Content)}`");
-                break;
-            case LineBreakInline:
-                _output.AppendLine();
+            case AutolinkInline autolink:
+                RenderAutolink(autolink);
                 break;
             case HtmlInline html:
-                RenderHtmlInline(html);
+                RenderHtmlInline(html.Tag);
                 break;
-            case AutolinkInline autolink:
-                _output.Append(CultureInfo.InvariantCulture, $"[{EscapeText(autolink.Url)}]({EscapeLinkUrl(autolink.Url)})");
+            case TaskList task:
+                _builder.Append(task.Checked ? "[x]" : "[ ]");
                 break;
-            case SpoilerInline spoiler:
-                _output.Append("||");
-                _output.Append(EscapeText(spoiler.Content.ToString()));
-                _output.Append("||");
-                break;
-            default:
-                // For unknown inline types, check if it's a container
-                if (inline is ContainerInline container)
-                {
-                    foreach (var child in container)
-                    {
-                        RenderInline(child);
-                    }
-                }
-
+            case ContainerInline container:
+                RenderInlines(container);
                 break;
         }
+    }
+
+    private void RenderInlineCode(string content)
+    {
+        if (content.Length == 0)
+        {
+            return;
+        }
+
+        var handle = _builder.Open(TelegramEntityType.Code);
+        _builder.Append(content);
+        _builder.Close(handle);
     }
 
     private void RenderEmphasis(EmphasisInline emphasis)
     {
-        var marker = string.Empty;
-
-        // Handle different emphasis types based on delimiter character and count
-        if (emphasis.DelimiterChar == '_' && emphasis.DelimiterCount == 2)
+        var type = GetEmphasisType(emphasis);
+        if (type is null)
         {
-            // Double underscore should be underline in Telegram
-            marker = "__";
-        }
-        else if (emphasis.DelimiterChar == '*' && emphasis.DelimiterCount == 2)
-        {
-            // Double asterisk is bold
-            marker = "*";
-        }
-        else if (emphasis.DelimiterChar == '_' && emphasis.DelimiterCount == 1)
-        {
-            // Single underscore is italic
-            // zero-width space is used to avoid conflicts
-            marker = "\u200B_\u200B";
-        }
-        else if (emphasis.DelimiterChar == '*' && emphasis.DelimiterCount == 1)
-        {
-            // Single asterisk is italic (but we prefer underscore for consistency)
-            // zero-width space is used to avoid conflicts
-            marker = "\u200B_\u200B";
-        }
-        else if (emphasis.DelimiterChar == '~')
-        {
-            // Strikethrough
-            marker = "~";
+            // Неизвестное выделение: показываем как написано, а не теряем
+            var delimiter = new string(emphasis.DelimiterChar, emphasis.DelimiterCount);
+            _builder.Append(delimiter);
+            RenderInlines(emphasis);
+            _builder.Append(delimiter);
+            return;
         }
 
-        if (!string.IsNullOrEmpty(marker))
+        var handle = _builder.Open(type.Value);
+        // Цикл здесь, а не через RenderInlines: на каждый уровень вложенности выделений - на один кадр стека меньше
+        for (var child = emphasis.FirstChild; child is not null; child = child.NextSibling)
         {
-            _output.Append(marker);
-            foreach (var child in emphasis)
-            {
-                RenderInline(child);
-            }
-
-            _output.Append(marker);
+            RenderInline(child);
         }
+
+        _builder.Close(handle);
     }
 
     private void RenderLink(LinkInline link)
     {
-        if (link.IsImage)
+        var url = link.GetDynamicUrl?.Invoke() ?? link.Url;
+        var handle = IsUsableUrl(url) ? _builder.Open(TelegramEntityType.TextLink, url!.Trim()) : default;
+        var start = _builder.Length;
+        RenderInlines(link);
+        if (!_builder.HasVisibleTextSince(start) && !string.IsNullOrWhiteSpace(url))
         {
-            // Images are not supported in Telegram markdown, show as a link instead
-            _output.Append('[');
-            // Use alt text from the image, or "Image" as fallback
-            foreach (var child in link)
-            {
-                RenderInline(child);
-            }
-
-            // If no alt text was found, use a default
-            if (link.FirstChild == null)
-            {
-                _output.Append("Image");
-            }
-
-            _output.Append(CultureInfo.InvariantCulture, $"]({EscapeLinkUrl(link.Url ?? string.Empty)})");
+            // Ссылка или картинка без текста: Telegram выбросит пустую ссылку целиком, показываем сам URL
+            _builder.Append(url.Trim());
         }
-        else
-        {
-            _output.Append('[');
-            foreach (var child in link)
-            {
-                RenderInline(child);
-            }
 
-            _output.Append(CultureInfo.InvariantCulture, $"]({EscapeLinkUrl(link.Url ?? string.Empty)})");
+        _builder.Close(handle);
+    }
+
+    private void RenderAutolink(AutolinkInline autolink)
+    {
+        if (autolink.IsEmail)
+        {
+            // Адрес почты Telegram распознаёт сам
+            _builder.Append(autolink.Url);
+            return;
+        }
+
+        var handle = IsUsableUrl(autolink.Url) ? _builder.Open(TelegramEntityType.TextLink, autolink.Url.Trim()) : default;
+        _builder.Append(autolink.Url);
+        _builder.Close(handle);
+    }
+
+    private void RenderHtmlInline(string html)
+    {
+        if (HtmlTagParser.TryParse(html, 0, out var tag, out _) && tag is not null)
+        {
+            ApplyHtmlTag(tag);
         }
     }
 
-    private void RenderHtmlInline(HtmlInline html)
+    /// <summary>
+    ///     Сырой HTML: теги превращаются в форматирование, текст - в текст (с раскодированными сущностями
+    ///     и схлопнутыми, как в браузере, пробелами). Регулярных выражений нет, разбор линейный.
+    /// </summary>
+    private void RenderHtml(string html)
     {
-        var tag = html.Tag;
-        switch (tag.ToLowerInvariant())
+        var position = 0;
+        while (position < html.Length)
+        {
+            var tagStart = html.IndexOf('<', position, StringComparison.Ordinal);
+            var textEnd = tagStart < 0 ? html.Length : tagStart;
+            if (textEnd > position)
+            {
+                AppendHtmlText(html[position..textEnd]);
+            }
+
+            if (tagStart < 0)
+            {
+                break;
+            }
+
+            if (HtmlTagParser.TryParse(html, tagStart, out var tag, out var tagEnd))
+            {
+                if (tag is not null)
+                {
+                    ApplyHtmlTag(tag);
+                }
+
+                position = tagEnd;
+            }
+            else
+            {
+                AppendHtmlText("<");
+                position = tagStart + 1;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Текст внутри HTML: пробельные символы схлопываются в один пробел, как в браузере. Пробел откладывается
+    ///     до следующего видимого символа, чтобы не оставлять его перед переводом строки и в начале строки.
+    /// </summary>
+    private void AppendHtmlText(string rawText)
+    {
+        var text = WebUtility.HtmlDecode(rawText);
+        if (_builder.IsInsidePre)
+        {
+            _builder.Append(text);
+            return;
+        }
+
+        foreach (var c in text)
+        {
+            if (c is ' ' or '\t' or '\n' or '\r' or '\f')
+            {
+                _htmlSpacePending = true;
+                continue;
+            }
+
+            FlushHtmlSpace();
+            _builder.Append(c);
+        }
+    }
+
+    private void FlushHtmlSpace()
+    {
+        if (_htmlSpacePending)
+        {
+            _htmlSpacePending = false;
+            if (!_builder.IsAtLineStart && !_builder.EndsWithSpace)
+            {
+                _builder.Append(' ');
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Применяет HTML-тег. Открытые теги запоминаются в стеке до конца блока: закрывающий тег закрывает ближайший
+    ///     открытый с тем же именем, непарный закрывающий игнорируется, незакрытые закрываются в конце блока.
+    /// </summary>
+    private void ApplyHtmlTag(HtmlTag tag)
+    {
+        var formatting = tag.IsClosing ? null : GetHtmlFormatting(tag);
+        var isBlockLevel = BlockLevelHtmlTags.Contains(tag.Name);
+        if (isBlockLevel || tag.Name is "br" or "hr" or "li" or "td" or "th")
+        {
+            // Дальше перевод строки или разделитель ячеек - отложенный пробел не нужен
+            _htmlSpacePending = false;
+        }
+        else if (formatting is not null || tag.Name == "img")
+        {
+            // Пробел перед форматированием остаётся снаружи: "слово <b>жирно</b>" -> "слово *жирно*"
+            FlushHtmlSpace();
+        }
+
+        switch (tag.Name)
+        {
+            case "br":
+                _builder.Append('\n');
+                return;
+            case "hr":
+                _builder.RequestNewLines(1);
+                _builder.Append(ThematicBreakText);
+                _builder.RequestNewLines(1);
+                return;
+            case "img":
+                RenderHtmlImage(tag);
+                return;
+            case "li":
+                _builder.RequestNewLines(1);
+                if (!tag.IsClosing)
+                {
+                    _builder.Append(BulletMarker + " ");
+                }
+
+                return;
+            case "td":
+            case "th":
+                if (!tag.IsClosing && !_builder.IsAtLineStart)
+                {
+                    _builder.Append(" | ");
+                }
+
+                return;
+        }
+
+        if (isBlockLevel)
+        {
+            _builder.RequestNewLines(1);
+        }
+
+        if (tag.IsClosing)
+        {
+            CloseHtmlTag(tag.Name);
+            return;
+        }
+
+        if (tag.IsSelfClosing || VoidHtmlTags.Contains(tag.Name))
+        {
+            return;
+        }
+
+        // Теги без форматирования тоже запоминаются: иначе их закрывающий тег закрыл бы чужой открытый тег с тем же именем
+        var handle = formatting is { } value ? _builder.Open(value.Type, value.Argument) : default;
+        _openHtmlTags.Add((tag.Name, handle));
+    }
+
+    private void RenderHtmlImage(HtmlTag tag)
+    {
+        var source = tag.GetAttribute("src");
+        var alternative = tag.GetAttribute("alt");
+        var text = string.IsNullOrWhiteSpace(alternative) ? source : alternative;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var handle = IsUsableUrl(source) ? _builder.Open(TelegramEntityType.TextLink, source!.Trim()) : default;
+        _builder.Append(text.Trim());
+        _builder.Close(handle);
+    }
+
+    private void CloseHtmlTag(string name)
+    {
+        for (var i = _openHtmlTags.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(_openHtmlTags[i].Name, name, StringComparison.Ordinal))
+            {
+                var handle = _openHtmlTags[i].Handle;
+                _openHtmlTags.RemoveAt(i);
+                _builder.Close(handle);
+                return;
+            }
+        }
+    }
+
+    private void CloseHtmlTags()
+    {
+        for (var i = _openHtmlTags.Count - 1; i >= 0; i--)
+        {
+            _builder.Close(_openHtmlTags[i].Handle);
+        }
+
+        _openHtmlTags.Clear();
+        _htmlSpacePending = false;
+    }
+
+    private static (TelegramEntityType Type, string? Argument)? GetHtmlFormatting(HtmlTag tag)
+    {
+        switch (tag.Name)
         {
             case "b":
             case "strong":
-                _output.Append('*');
-                break;
-            case "/b":
-            case "/strong":
-                _output.Append('*');
-                break;
+            case "h1":
+            case "h2":
+            case "h3":
+            case "h4":
+            case "h5":
+            case "h6":
+                return (TelegramEntityType.Bold, null);
             case "i":
             case "em":
-                _output.Append("\u200B_\u200B");
-                break;
-            case "/i":
-            case "/em":
-                _output.Append("\u200B_\u200B");
-                break;
+            case "cite":
+                return (TelegramEntityType.Italic, null);
             case "u":
-                _output.Append("__");
-                break;
-            case "/u":
-                _output.Append("__");
-                break;
+            case "ins":
+                return (TelegramEntityType.Underline, null);
             case "s":
             case "strike":
-                _output.Append('~');
-                break;
-            case "/s":
-            case "/strike":
-                _output.Append('~');
-                break;
+            case "del":
+                return (TelegramEntityType.Strikethrough, null);
             case "code":
-                _output.Append('`');
-                break;
-            case "/code":
-                _output.Append('`');
-                break;
+            case "kbd":
+            case "samp":
+            case "tt":
+                return (TelegramEntityType.Code, null);
+            case "pre":
+                return (TelegramEntityType.Pre, null);
+            case "blockquote":
+                return (TelegramEntityType.Blockquote, null);
+            case "tg-spoiler":
+                return (TelegramEntityType.Spoiler, null);
+            case "span":
+                var classes = tag.GetAttribute("class");
+                return classes is not null && classes.Contains("tg-spoiler", StringComparison.OrdinalIgnoreCase)
+                    ? (TelegramEntityType.Spoiler, null)
+                    : null;
+            case "a":
+                var href = tag.GetAttribute("href");
+                return IsUsableUrl(href) ? (TelegramEntityType.TextLink, href!.Trim()) : null;
+            default:
+                return null;
         }
     }
 
-    private static string EscapeText(string text)
+    private static TelegramEntityType? GetEmphasisType(EmphasisInline emphasis)
     {
-        if (string.IsNullOrEmpty(text))
+        return (emphasis.DelimiterChar, emphasis.DelimiterCount) switch
         {
-            return string.Empty;
+            ('*', 2) => TelegramEntityType.Bold,
+            ('*', 1) or ('_', 1) => TelegramEntityType.Italic,
+            ('_', 2) => TelegramEntityType.Underline,
+            ('~', 2) => TelegramEntityType.Strikethrough,
+            ('|', 2) => TelegramEntityType.Spoiler,
+            _ => null
+        };
+    }
+
+    private static bool IsUsableUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return false;
         }
 
-        var result = new StringBuilder();
-        foreach (var c in text)
+        foreach (var c in url.AsSpan().Trim())
         {
-            if (SpecialChars.Contains(c) || c == '\\')
+            if (char.IsWhiteSpace(c))
             {
-                result.Append('\\');
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int GetStartNumber(ListBlock list)
+    {
+        return int.TryParse(list.OrderedStart, NumberStyles.None, CultureInfo.InvariantCulture, out var start) ? start : 1;
+    }
+
+    /// <summary>
+    ///     Текст блока кода без пустых строк в начале и в конце (отступ первой строки сохраняется).
+    /// </summary>
+    private static string GetCodeText(CodeBlock code)
+    {
+        var lines = code.Lines;
+        var first = 0;
+        var last = lines.Count - 1;
+        while (first <= last && lines.Lines[first].Slice.AsSpan().IsWhiteSpace())
+        {
+            first++;
+        }
+
+        while (last >= first && lines.Lines[last].Slice.AsSpan().IsWhiteSpace())
+        {
+            last--;
+        }
+
+        var content = new StringBuilder();
+        for (var i = first; i <= last; i++)
+        {
+            if (i > first)
+            {
+                content.Append('\n');
             }
 
-            result.Append(c);
+            content.Append(lines.Lines[i].Slice.AsSpan());
         }
 
-        return result.ToString();
+        return content.ToString();
     }
 
-    private static string EscapeCodeContent(string text)
+    /// <summary>
+    ///     Язык блока кода в том виде, в котором его примет Telegram: одно слово без пробелов и обратных кавычек.
+    /// </summary>
+    private static string? SanitizeLanguage(string? info)
     {
-        if (string.IsNullOrEmpty(text))
+        if (string.IsNullOrWhiteSpace(info))
         {
-            return string.Empty;
+            return null;
         }
 
-        return text.Replace("\\", @"\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal);
+        var language = new StringBuilder();
+        foreach (var c in info.AsSpan().Trim())
+        {
+            if (char.IsWhiteSpace(c) || language.Length >= MaxLanguageLength)
+            {
+                break;
+            }
+
+            if (char.IsAsciiLetterOrDigit(c) || c is '+' or '#' or '-' or '_' or '.')
+            {
+                language.Append(c);
+            }
+        }
+
+        return language.Length > 0 ? language.ToString() : null;
     }
 
-    private static string EscapeLinkUrl(string url)
+    private static void AppendBlockPlainText(StringBuilder output, Block block)
     {
-        if (string.IsNullOrEmpty(url))
+        switch (block)
         {
-            return string.Empty;
-        }
+            case LeafBlock { Inline: not null } leaf:
+                AppendPlainChildren(output, leaf.Inline);
+                break;
+            case LeafBlock leaf:
+                if (leaf.Lines.Count > 0)
+                {
+                    output.Append(leaf.Lines.ToString());
+                }
 
-        return url.Replace("\\", @"\\", StringComparison.Ordinal).Replace(")", "\\)", StringComparison.Ordinal);
+                break;
+            case ContainerBlock container:
+                foreach (var child in container)
+                {
+                    if (output.Length > 0 && output[^1] != ' ')
+                    {
+                        output.Append(' ');
+                    }
+
+                    AppendBlockPlainText(output, child);
+                }
+
+                break;
+        }
     }
 
-    private static string GetPlainText(Inline inline)
+    private static void AppendPlainChildren(StringBuilder output, ContainerInline container)
+    {
+        for (var inline = container.FirstChild; inline is not null; inline = inline.NextSibling)
+        {
+            AppendPlainText(output, inline);
+        }
+    }
+
+    /// <summary>
+    ///     Видимый текст строчных элементов без форматирования - для таблиц, которые выводятся блоком кода.
+    /// </summary>
+    private static void AppendPlainText(StringBuilder output, Inline inline)
     {
         switch (inline)
         {
             case LiteralInline literal:
-                return literal.Content.ToString();
-            case EmphasisInline emphasis:
-                var result = new StringBuilder();
-                foreach (var child in emphasis)
-                {
-                    result.Append(GetPlainText(child));
-                }
-
-                return result.ToString();
-            case LinkInline link:
-                var linkResult = new StringBuilder();
-                foreach (var child in link)
-                {
-                    linkResult.Append(GetPlainText(child));
-                }
-
-                return linkResult.ToString();
+                output.Append(literal.Content.AsSpan());
+                break;
+            case HtmlEntityInline entity:
+                output.Append(entity.Transcoded.AsSpan());
+                break;
             case CodeInline code:
-                return code.Content;
-            default:
-                return string.Empty;
+                output.Append(code.Content);
+                break;
+            case LineBreakInline:
+                output.Append(' ');
+                break;
+            case HtmlInline html:
+                if (HtmlTagParser.TryParse(html.Tag, 0, out var tag, out _) && tag is { Name: "br" })
+                {
+                    output.Append(' ');
+                }
+
+                break;
+            case AutolinkInline autolink:
+                output.Append(autolink.Url);
+                break;
+            case TaskList task:
+                output.Append(task.Checked ? "[x]" : "[ ]");
+                break;
+            case EmphasisInline emphasis when GetEmphasisType(emphasis) is null or TelegramEntityType.Spoiler:
+                // Форматирования в таблице нет, а спойлер и неизвестное выделение показываем так, как они написаны
+                var delimiter = new string(emphasis.DelimiterChar, emphasis.DelimiterCount);
+                output.Append(delimiter);
+                AppendPlainChildren(output, emphasis);
+                output.Append(delimiter);
+                break;
+            case LinkInline link:
+                var before = output.Length;
+                AppendPlainChildren(output, link);
+                if (output.Length == before && !string.IsNullOrWhiteSpace(link.Url))
+                {
+                    output.Append(link.Url);
+                }
+
+                break;
+            case ContainerInline container:
+                AppendPlainChildren(output, container);
+                break;
         }
     }
 }

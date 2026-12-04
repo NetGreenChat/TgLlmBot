@@ -6,6 +6,9 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal;
 
 public static class MarkdownPipelineBuilderExtensions
 {
+    /// <summary>
+    ///     Включает спойлеры Telegram <c>||текст||</c>.
+    /// </summary>
     public static MarkdownPipelineBuilder UseSpoilers(this MarkdownPipelineBuilder pipeline)
     {
         ArgumentNullException.ThrowIfNull(pipeline);
