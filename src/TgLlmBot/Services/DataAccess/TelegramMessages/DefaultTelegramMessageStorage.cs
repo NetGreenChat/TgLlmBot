@@ -108,7 +108,7 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
                 }
 
                 // Правка или повторная доставка: одна строка на сообщение чата
-                ApplyUpdate(existing, incoming);
+                StoredMessageUpdate.Apply(existing, incoming);
                 await dbContext.SaveChangesAsync(cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 return existing;
@@ -453,52 +453,6 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
             {
                 message.Media.Add(item);
             }
-        }
-    }
-
-    /// <summary>
-    ///     Переносит в уже сохранённую строку то, что могло измениться: правку текста, подписи или
-    ///     вложений и свежие данные об авторе.
-    /// </summary>
-    /// <remarks>
-    ///     Вложения пересоздаются, только если поменялся сам набор файлов: иначе повторная
-    ///     доставка апдейта или правка одного текста стёрли бы уже готовые описания.
-    /// </remarks>
-    private static void ApplyUpdate(DbChatMessage existing, DbChatMessage incoming)
-    {
-        existing.MessageThreadId = incoming.MessageThreadId;
-        existing.ReplyToMessageId = incoming.ReplyToMessageId;
-        existing.ReplyToQuoteText = incoming.ReplyToQuoteText;
-        existing.FromUserId = incoming.FromUserId;
-        existing.FromUsername = incoming.FromUsername;
-        existing.FromFirstName = incoming.FromFirstName;
-        existing.FromLastName = incoming.FromLastName;
-        existing.Text = incoming.Text;
-        existing.Caption = incoming.Caption;
-        existing.MediaGroupId = incoming.MediaGroupId;
-        if (incoming.EditDate is not null)
-        {
-            existing.EditDate = incoming.EditDate;
-        }
-
-        var existingFiles = existing.Media
-            .OrderBy(static x => x.Order)
-            .Select(static x => (x.Kind, x.FileUniqueId))
-            .ToArray();
-        var incomingFiles = incoming.Media
-            .OrderBy(static x => x.Order)
-            .Select(static x => (x.Kind, x.FileUniqueId))
-            .ToArray();
-        if (existingFiles.SequenceEqual(incomingFiles))
-        {
-            return;
-        }
-
-        // Связь обязательная, поэтому убранные из коллекции вложения EF удалит как сирот
-        existing.Media.Clear();
-        foreach (var media in incoming.Media)
-        {
-            existing.Media.Add(media);
         }
     }
 
