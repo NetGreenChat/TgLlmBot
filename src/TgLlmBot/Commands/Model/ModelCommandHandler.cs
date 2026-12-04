@@ -39,5 +39,4 @@ public class ModelCommandHandler : AbstractCommandHandler<ModelCommand>
             },
             cancellationToken: cancellationToken);
     }
-
 }

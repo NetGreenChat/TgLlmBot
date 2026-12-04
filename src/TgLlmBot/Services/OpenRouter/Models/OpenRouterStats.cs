@@ -1,4 +1,4 @@
-﻿namespace TgLlmBot.Services.OpenRouter.Models;
+namespace TgLlmBot.Services.OpenRouter.Models;
 
 public class OpenRouterStats
 {

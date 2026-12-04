@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace TgLlmBot.Commands.ChatWithLlm.Services;
 

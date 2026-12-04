@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Markdig.Helpers;
 using Markdig.Syntax.Inlines;
 

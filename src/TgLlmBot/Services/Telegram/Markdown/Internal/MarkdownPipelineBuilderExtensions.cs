@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Markdig;
 using TgLlmBot.Services.Telegram.Markdown.Internal.Extensions.Spoiler;
 

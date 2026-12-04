@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 namespace TgLlmBot.Services.Telegram.RequestHandler;

@@ -1,4 +1,4 @@
-﻿namespace TgLlmBot.Services.Telegram.Markdown;
+namespace TgLlmBot.Services.Telegram.Markdown;
 
 public interface ITelegramMarkdownConverter
 {

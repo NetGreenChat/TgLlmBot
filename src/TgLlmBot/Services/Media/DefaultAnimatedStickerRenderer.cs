@@ -93,7 +93,7 @@ public partial class DefaultAnimatedStickerRenderer : IAnimatedStickerRenderer
                 using (animation)
                 {
                     var rendered = RenderFrames(animation);
-                    var elapsedMilliseconds = (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+                    var elapsedMilliseconds = (long) Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
                     Log.AnimationRendered(
                         _logger,
                         content.Length,
@@ -115,7 +115,7 @@ public partial class DefaultAnimatedStickerRenderer : IAnimatedStickerRenderer
 
     private static RenderedAnimation RenderFrames(Animation animation)
     {
-        var sourceFrameCount = Math.Max(1, (int)Math.Round(animation.OutPoint - animation.InPoint));
+        var sourceFrameCount = Math.Max(1, (int) Math.Round(animation.OutPoint - animation.InPoint));
         var frameCount = Math.Min(MaxFrames, sourceFrameCount);
         var fps = animation.Fps > 0 ? animation.Fps : FallbackFps;
         var imageInfo = new SKImageInfo(FrameSize, FrameSize, SKColorType.Rgba8888, SKAlphaType.Premul);
@@ -130,7 +130,7 @@ public partial class DefaultAnimatedStickerRenderer : IAnimatedStickerRenderer
                 // Кадры берём равномерно по всей длине петли, включая самый первый и самый последний
                 var frameIndex = frameCount is 1
                     ? 0
-                    : (int)Math.Round((double)i * (sourceFrameCount - 1) / (frameCount - 1));
+                    : (int) Math.Round((double) i * (sourceFrameCount - 1) / (frameCount - 1));
                 frameIndices[i] = frameIndex;
 
                 // Прозрачность JPEG не переживёт, поэтому кадр кладётся на белое: на нём

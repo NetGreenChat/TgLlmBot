@@ -56,6 +56,7 @@ public class DbChatMessage
     ///     Заполнен, только когда автор ответил не на всё сообщение, а на выделенный его фрагмент.
     /// </summary>
     public string? ReplyToQuoteText { get; set; }
+
     public DateTime Date { get; set; }
     public long? FromUserId { get; set; }
     public string? FromUsername { get; set; }

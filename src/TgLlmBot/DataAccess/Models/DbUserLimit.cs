@@ -1,4 +1,4 @@
-﻿namespace TgLlmBot.DataAccess.Models;
+namespace TgLlmBot.DataAccess.Models;
 
 public class DbUserLimit
 {
