@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -12,16 +14,31 @@ namespace TgLlmBot.Services.Media;
 
 public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
 {
+    /// <summary>
+    ///     Бюджет на скачивание одного файла - вместе с <c>getFile</c>.
+    /// </summary>
+    /// <remarks>
+    ///     Таймаут HttpClient кончается на заголовках ответа, а тело Telegram.Bot читает уже без
+    ///     него: пришли заголовки и встал поток - и скачивание висит, пока соединение не порвётся
+    ///     само, а вместе с ним стоит воркер чата. Файл до 20 МБ из Bot API качается за секунды;
+    ///     не уложился в минуту - сбой временный, следующая попытка может пройти.
+    /// </remarks>
+    public static readonly TimeSpan DownloadTimeout = TimeSpan.FromSeconds(60);
+
     private readonly TelegramBotClient _bot;
     private readonly ILogger<DefaultTelegramMediaDownloader> _logger;
+    private readonly TimeProvider _timeProvider;
 
     public DefaultTelegramMediaDownloader(
         TelegramBotClient bot,
+        TimeProvider timeProvider,
         ILogger<DefaultTelegramMediaDownloader> logger)
     {
         ArgumentNullException.ThrowIfNull(bot);
+        ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(logger);
         _bot = bot;
+        _timeProvider = timeProvider;
         _logger = logger;
     }
 
@@ -35,9 +52,11 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
             return MediaOperationResult<DownloadedMedia>.PermanentFailure();
         }
 
+        using var timeout = new CancellationTokenSource(DownloadTimeout, _timeProvider);
+        using var download = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {
-            var file = await _bot.GetFile(fileId, cancellationToken);
+            var file = await _bot.GetFile(fileId, download.Token);
             if (file is null || string.IsNullOrEmpty(file.FilePath))
             {
                 Log.FileMetadataMissing(_logger, fileId);
@@ -52,7 +71,7 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
                 return MediaOperationResult<DownloadedMedia>.PermanentFailure();
             }
 
-            var content = await DownloadContentAsync(file.FilePath, file.FileSize, cancellationToken);
+            var content = await DownloadContentAsync(file.FilePath, file.FileSize, download.Token);
             if (content is null)
             {
                 Log.UndeclaredFileTooLarge(_logger, fileId, TelegramFileLimits.MaxDownloadBytes);
@@ -79,6 +98,12 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
             // уходит именно отмена, иначе остановка приложения выглядела бы сбоем вложения
             throw new OperationCanceledException(ex.Message, ex, cancellationToken);
         }
+        catch (Exception ex) when (timeout.IsCancellationRequested)
+        {
+            // Telegram не уложился в бюджет - встал посреди тела или вовсе не ответил
+            Log.DownloadTimedOut(_logger, fileId, (long) DownloadTimeout.TotalSeconds, ex);
+            return MediaOperationResult<DownloadedMedia>.TransientFailure();
+        }
         catch (ApiRequestException ex)
         {
             // Ответ Bot API с кодом ошибки: 429 и 5xx пройдут, если подождать, а 400 ("file is
@@ -95,10 +120,13 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
         }
         catch (RequestException ex)
         {
-            // Сеть, таймаут или ответ не от Bot API: без кода ответа или с 408/429/5xx - временно
+            // Сеть, таймаут или ответ не от Bot API: без кода ответа или с 408/429/5xx - временно.
+            // Обрыв посреди тела файла Telegram.Bot заворачивает в RequestException с кодом уже
+            // полученного ответа - 200: это тоже сеть, а не отказ отдавать файл
             var isTransient = ex.HttpStatusCode is not { } status
                               || status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
-                              || (int) status >= 500;
+                              || (int) status >= 500
+                              || ((int) status is >= 200 and < 300 && IsInterruptedTransfer(ex.InnerException));
             Log.DownloadRequestFailed(_logger, fileId, isTransient, ex);
             return MediaOperationResult<DownloadedMedia>.Failure(isTransient);
         }
@@ -108,6 +136,24 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
             Log.DownloadFailed(_logger, fileId, ex);
             return MediaOperationResult<DownloadedMedia>.TransientFailure();
         }
+    }
+
+    /// <summary>
+    ///     Оборвалась ли передача по вине сети: соединение сброшено или закрыто посреди тела,
+    ///     сокет отвалился, чтение не дождалось данных.
+    /// </summary>
+    private static bool IsInterruptedTransfer(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            // HttpIOException ("response ended prematurely") - тоже IOException
+            if (current is IOException or SocketException or HttpRequestException or TimeoutException or OperationCanceledException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -168,6 +214,9 @@ public partial class DefaultTelegramMediaDownloader : ITelegramMediaDownloader
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Telegram file {FileId} turned out longer than its declared size")]
         public static partial void FileLongerThanDeclared(ILogger logger, string fileId, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Telegram file {FileId} was not downloaded within {TimeoutSeconds} s")]
+        public static partial void DownloadTimedOut(ILogger logger, string fileId, long timeoutSeconds, Exception exception);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to download Telegram file {FileId}, transient: {IsTransient}")]
         public static partial void DownloadRequestFailed(ILogger logger, string fileId, bool isTransient, Exception exception);

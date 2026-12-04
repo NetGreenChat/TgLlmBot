@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Telegram.Bot;
 using TgLlmBot.Services.Media;
 
@@ -87,6 +89,66 @@ public class DefaultTelegramMediaDownloaderTests
         Assert.True(result.IsTransientFailure);
     }
 
+    [Theory]
+    [MemberData(nameof(BrokenTransfers))]
+    public async Task DownloadAsync_TreatsConnectionBrokenMidBodyAsTransient(string kind)
+    {
+        // Заголовки 200 уже пришли, а тело оборвалось: Telegram.Bot заворачивает это в
+        // RequestException с кодом 200 - но это сеть, а не отказ Telegram отдавать файл
+        using var api = new FakeBotApi(GetFileOk(200_000), _ => Content(new BrokenStream(Jpeg, CreateTransferError(kind))));
+
+        var result = await api.CreateDownloader().DownloadAsync("file", TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsFailed);
+        Assert.True(result.IsTransientFailure);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_TreatsMalformedBotApiResponseAsPermanent()
+    {
+        // 200 с чем-то, что не разбирается как ответ Bot API, - не сеть: повтор даст то же самое
+        using var api = new FakeBotApi(_ => Json(HttpStatusCode.OK, """{"ok":tru"""), _ => Content(Jpeg));
+
+        var result = await api.CreateDownloader().DownloadAsync("file", TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsFailed);
+        Assert.False(result.IsTransientFailure);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_GivesUpOnStalledBodyAfterTimeout()
+    {
+        // Заголовки пришли, а тело встало: таймаут HttpClient кончился на заголовках, и без
+        // своего бюджета скачивание висело бы, пока соединение не порвётся само
+        var time = new FakeTimeProvider();
+        using var stalled = new StalledStream(Jpeg);
+        using var api = new FakeBotApi(GetFileOk(200_000), _ => Content(stalled), time);
+
+        var download = api.CreateDownloader().DownloadAsync("file", TestContext.Current.CancellationToken);
+        await stalled.Stalled.WaitAsync(TestContext.Current.CancellationToken);
+        time.Advance(DefaultTelegramMediaDownloader.DownloadTimeout - TimeSpan.FromSeconds(1));
+        Assert.False(download.IsCompleted);
+        time.Advance(TimeSpan.FromSeconds(1));
+        var result = await download.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsFailed);
+        Assert.True(result.IsTransientFailure);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_PropagatesCancellationOfStalledBody()
+    {
+        using var stalled = new StalledStream(Jpeg);
+        using var api = new FakeBotApi(GetFileOk(200_000), _ => Content(stalled));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+
+        var download = api.CreateDownloader().DownloadAsync("file", cancellation.Token);
+        await stalled.Stalled.WaitAsync(TestContext.Current.CancellationToken);
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+    }
+
     [Fact]
     public async Task DownloadAsync_RejectsUnknownFormat()
     {
@@ -120,6 +182,152 @@ public class DefaultTelegramMediaDownloaderTests
         };
     }
 
+    private static HttpResponseMessage Content(Stream content)
+    {
+        return new(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(content)
+        };
+    }
+
+    public static TheoryData<string> BrokenTransfers()
+    {
+        return ["connection reset", "response ended", "socket"];
+    }
+
+    private static IOException CreateTransferError(string kind)
+    {
+        return kind switch
+        {
+            "connection reset" => new IOException("Connection reset by peer"),
+            "response ended" => new HttpIOException(HttpRequestError.ResponseEnded, "The response ended prematurely"),
+            _ => new IOException("Unable to read data from the transport connection", new SocketException((int) SocketError.ConnectionReset))
+        };
+    }
+
+    /// <summary>
+    ///     Тело файла, которое отдаёт начало и обрывается.
+    /// </summary>
+    private sealed class BrokenStream(byte[] prefix, Exception error) : Stream
+    {
+        private int _position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_position >= prefix.Length)
+            {
+                throw error;
+            }
+
+            var read = Math.Min(count, prefix.Length - _position);
+            Array.Copy(prefix, _position, buffer, offset, read);
+            _position += read;
+            return read;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void SetLength(long value)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            throw new NotSupportedException();
+        }
+    }
+
+    /// <summary>
+    ///     Тело файла, которое отдаёт начало и встаёт, пока чтение не отменят.
+    /// </summary>
+    private sealed class StalledStream(byte[] prefix) : Stream
+    {
+        private readonly TaskCompletionSource _stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _position;
+
+        public Task Stalled => _stalled.Task;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position < prefix.Length)
+            {
+                var read = Math.Min(buffer.Length, prefix.Length - _position);
+                prefix.AsMemory(_position, read).CopyTo(buffer);
+                _position += read;
+                return read;
+            }
+
+            _stalled.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void SetLength(long value)
+        {
+            throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            throw new NotSupportedException();
+        }
+    }
+
     /// <summary>
     ///     Bot API в памяти: getFile отвечает, как скажет тест, а скачивание отдаёт содержимое файла.
     /// </summary>
@@ -128,12 +336,17 @@ public class DefaultTelegramMediaDownloaderTests
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _download;
         private readonly Func<HttpRequestMessage, HttpResponseMessage> _getFile;
         private readonly HttpClient _httpClient;
+        private readonly TimeProvider _timeProvider;
         private int _downloads;
 
-        public FakeBotApi(Func<HttpRequestMessage, HttpResponseMessage> getFile, Func<HttpRequestMessage, HttpResponseMessage> download)
+        public FakeBotApi(
+            Func<HttpRequestMessage, HttpResponseMessage> getFile,
+            Func<HttpRequestMessage, HttpResponseMessage> download,
+            TimeProvider? timeProvider = null)
         {
             _getFile = getFile;
             _download = download;
+            _timeProvider = timeProvider ?? TimeProvider.System;
             _httpClient = new(this, false);
         }
 
@@ -141,7 +354,7 @@ public class DefaultTelegramMediaDownloaderTests
 
         public DefaultTelegramMediaDownloader CreateDownloader()
         {
-            return new(new TelegramBotClient(Token, _httpClient), NullLogger<DefaultTelegramMediaDownloader>.Instance);
+            return new(new TelegramBotClient(Token, _httpClient), _timeProvider, NullLogger<DefaultTelegramMediaDownloader>.Instance);
         }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
