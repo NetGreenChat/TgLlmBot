@@ -1,33 +1,32 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Admins;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
-using TgLlmBot.Services.Resources;
 
 namespace TgLlmBot.Commands.ResetChatSystemPrompt;
 
 public class ResetChatSystemPromptCommandHandler : AbstractCommandHandler<ResetChatSystemPromptCommand>
 {
-    private readonly TelegramBotClient _bot;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly IChatAdminVerifier _adminVerifier;
+    private readonly ITelegramCommandResponder _responder;
     private readonly ISystemPromptService _systemPrompt;
 
-    public ResetChatSystemPromptCommandHandler(TelegramBotClient bot, ISystemPromptService systemPrompt, ITelegramMessageStorage storage)
+    public ResetChatSystemPromptCommandHandler(
+        ISystemPromptService systemPrompt,
+        IChatAdminVerifier adminVerifier,
+        ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(storage);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(adminVerifier);
+        ArgumentNullException.ThrowIfNull(responder);
         _systemPrompt = systemPrompt;
-        _storage = storage;
+        _adminVerifier = adminVerifier;
+        _responder = responder;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -37,59 +36,22 @@ public class ResetChatSystemPromptCommandHandler : AbstractCommandHandler<ResetC
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
-            if (isAdmin)
+            if (!await _adminVerifier.IsAdminAsync(command.Message, cancellationToken))
             {
-                await _systemPrompt.ResetChatPromptAsync(command.Message.Chat.Id, cancellationToken);
-                var response = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "👌 Теперь для чата использую стандартный системный промпт",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+                await _responder.ReplyAccessDeniedAsync(command.Message, "❌ Только администраторы могут менять системный промпт чата", cancellationToken);
+                return;
             }
-            else
-            {
-                var response = await _bot.SendPhoto(
-                    command.Message.Chat,
-                    new InputFileStream(new MemoryStream(EmbeddedResources.NoJpg), "no.jpg"),
-                    "❌ Только администраторы могут менять системный промпт чата",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
-            }
+
+            await _systemPrompt.ResetChatPromptAsync(command.Message.Chat.Id, cancellationToken);
+            await _responder.ReplyAsync(command.Message, "👌 Теперь для чата использую стандартный системный промпт", ParseMode.None, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                ex.Message,
-                ParseMode.None,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
         }
-    }
-
-    private async Task<bool> IsAdminMessageAsync(ResetChatSystemPromptCommand command, CancellationToken cancellationToken)
-    {
-        if (command.Message.Chat.Type is ChatType.Group or ChatType.Supergroup && command.Message.From is not null)
-        {
-            var admins = await _bot.GetChatAdministrators(command.Message.Chat, cancellationToken: cancellationToken);
-            return admins.Any(x => x.User.Id == command.Message.From.Id);
-        }
-
-        return true;
     }
 }

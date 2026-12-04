@@ -33,6 +33,8 @@ using TgLlmBot.Commands.SetChatLimit;
 using TgLlmBot.Commands.SetChatSystemPrompt;
 using TgLlmBot.Commands.SetLimit;
 using TgLlmBot.Commands.SetPersonalSystemPrompt;
+using TgLlmBot.Commands.Shared.Admins;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Commands.ShowChatSystemPrompt;
 using TgLlmBot.Commands.ShowPersonalSystemPrompt;
 using TgLlmBot.Commands.Sticker;
@@ -178,8 +180,10 @@ public partial class Program
                 ApplicationConfiguration.Convert(x));
         // Time provider
         builder.Services.AddSingleton<TimeProvider>(_ => TimeProvider.System);
-        // Telegram client
+        // Telegram client: один экземпляр и под своим типом (на нём события приёма апдейтов),
+        // и под интерфейсом - через него ходят обработчики команд
         builder.Services.AddSingleton(new TelegramBotClient(config.Telegram.BotToken));
+        builder.Services.AddSingleton<ITelegramBotClient>(static resolver => resolver.GetRequiredService<TelegramBotClient>());
         // Telegram markdown
         builder.Services.AddSingleton<ITelegramMarkdownConverter, DefaultTelegramMarkdownConverter>();
         // Telegram bot self-info (to allow the bot to know about itself)
@@ -195,6 +199,9 @@ public partial class Program
         // Command dispatch
         builder.Services.AddSingleton(new DefaultTelegramCommandDispatcherOptions(config.Telegram.BotName));
         builder.Services.AddSingleton<ITelegramCommandDispatcher, DefaultTelegramCommandDispatcher>();
+        // Command handlers: общие для всех ответ с сохранением в историю и проверка администратора
+        builder.Services.AddSingleton<ITelegramCommandResponder, DefaultTelegramCommandResponder>();
+        builder.Services.AddSingleton<IChatAdminVerifier, DefaultChatAdminVerifier>();
         // Command handlers
         builder.Services.AddSingleton(new DisplayHelpCommandHandlerOptions(config.Telegram.BotName));
         builder.Services.AddSingleton<DisplayHelpCommandHandler>();

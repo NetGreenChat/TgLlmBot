@@ -2,28 +2,25 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.CommandDispatcher;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
 
 namespace TgLlmBot.Commands.SetPersonalSystemPrompt;
 
 public class SetPersonalSystemPromptCommandHandler : AbstractCommandHandler<SetPersonalSystemPromptCommand>
 {
-    private readonly TelegramBotClient _bot;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly ITelegramCommandResponder _responder;
     private readonly ISystemPromptService _systemPrompt;
 
-    public SetPersonalSystemPromptCommandHandler(TelegramBotClient bot, ISystemPromptService systemPrompt, ITelegramMessageStorage storage)
+    public SetPersonalSystemPromptCommandHandler(ISystemPromptService systemPrompt, ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(storage);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(responder);
         _systemPrompt = systemPrompt;
-        _storage = storage;
+        _responder = responder;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -33,62 +30,32 @@ public class SetPersonalSystemPromptCommandHandler : AbstractCommandHandler<SetP
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var prompt = command.Arguments;
-            if (string.IsNullOrWhiteSpace(prompt))
+            if (string.IsNullOrWhiteSpace(command.Arguments))
             {
-                var hint = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "⚠️ Напиши текст промпта после команды, например: !personal_role отвечай кратко. Сбросить персональный промпт - !personal_role_reset",
+                await _responder.ReplyAsync(
+                    command.Message,
+                    $"⚠️ Напиши текст промпта после команды, например: {CommandNames.SetPersonalPrompt} отвечай кратко. Сбросить персональный промпт - {CommandNames.ResetPersonalPrompt}",
                     ParseMode.None,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(hint, command.Self, cancellationToken);
+                    cancellationToken);
                 return;
             }
 
-            if (command.Message.From is null)
+            if (command.Message.From is not { } from)
             {
-                var response = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "❌ Не удалось поменять персональный системный промпт",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+                await _responder.ReplyAsync(command.Message, "❌ Не удалось поменять персональный системный промпт", ParseMode.None, cancellationToken);
+                return;
             }
-            else
-            {
-                await _systemPrompt.SetUserChatPromptAsync(command.Message.Chat.Id, command.Message.From.Id, prompt, cancellationToken);
-                var response = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "✅ Персональный системный промпт успешно изменён",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
-            }
+
+            await _systemPrompt.SetUserChatPromptAsync(command.Message.Chat.Id, from.Id, command.Arguments, cancellationToken);
+            await _responder.ReplyAsync(command.Message, "✅ Персональный системный промпт успешно изменён", ParseMode.None, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                ex.Message,
-                ParseMode.None,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
         }
     }
 }

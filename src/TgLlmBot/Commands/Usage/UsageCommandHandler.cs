@@ -3,9 +3,9 @@ using System.Globalization;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.OpenRouter;
 using TgLlmBot.Services.OpenRouter.Models;
 using TgLlmBot.Services.Telegram.Markdown;
@@ -14,28 +14,28 @@ namespace TgLlmBot.Commands.Usage;
 
 public class UsageCommandHandler : AbstractCommandHandler<UsageCommand>
 {
-    private readonly TelegramBotClient _bot;
     private readonly ITelegramMarkdownConverter _markdownConverter;
     private readonly IOpenRouterKeyUsageProvider _openRouterKeyUsageProvider;
+    private readonly ITelegramCommandResponder _responder;
     private readonly TimeProvider _timeProvider;
     private OpenRouterStats _keyStats;
     private DateTimeOffset _lastUpdateAt;
 
 
     public UsageCommandHandler(
-        TelegramBotClient bot,
         IOpenRouterKeyUsageProvider openRouterKeyUsageProvider,
         TimeProvider timeProvider,
-        ITelegramMarkdownConverter markdownConverter)
+        ITelegramMarkdownConverter markdownConverter,
+        ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(openRouterKeyUsageProvider);
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(markdownConverter);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(responder);
         _openRouterKeyUsageProvider = openRouterKeyUsageProvider;
         _timeProvider = timeProvider;
         _markdownConverter = markdownConverter;
+        _responder = responder;
         _lastUpdateAt = DateTimeOffset.MinValue;
         _keyStats = new(0, 0, 0);
     }
@@ -53,15 +53,7 @@ public class UsageCommandHandler : AbstractCommandHandler<UsageCommand>
         }
 
         var response = BuildResponseTemplate(_markdownConverter, _keyStats);
-        await _bot.SendMessage(
-            command.Message.Chat,
-            response,
-            ParseMode.MarkdownV2,
-            new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
+        await _responder.ReplyAsync(command.Message, response, ParseMode.MarkdownV2, cancellationToken);
     }
 
     private static string BuildResponseTemplate(

@@ -1,42 +1,34 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.Telegram.Markdown;
 
 namespace TgLlmBot.Commands.Model;
 
 public class ModelCommandHandler : AbstractCommandHandler<ModelCommand>
 {
-    private readonly TelegramBotClient _bot;
+    private readonly ITelegramCommandResponder _responder;
     private readonly string _response;
 
     public ModelCommandHandler(
         ModelCommandHandlerOptions options,
-        TelegramBotClient bot,
+        ITelegramCommandResponder responder,
         ITelegramMarkdownConverter markdownConverter)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(bot);
+        ArgumentNullException.ThrowIfNull(responder);
         ArgumentNullException.ThrowIfNull(markdownConverter);
         _response = markdownConverter.ConvertToSolidTelegramMarkdown(ModelInfoFormatter.Build(options));
-        _bot = bot;
+        _responder = responder;
     }
 
     public override async Task HandleAsync(ModelCommand command, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(command);
-        await _bot.SendMessage(
-            command.Message.Chat,
-            _response,
-            ParseMode.MarkdownV2,
-            new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        await _responder.ReplyAsync(command.Message, _response, ParseMode.MarkdownV2, cancellationToken);
     }
 }

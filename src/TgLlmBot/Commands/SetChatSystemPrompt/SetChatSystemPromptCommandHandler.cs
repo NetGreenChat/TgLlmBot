@@ -1,36 +1,33 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
-using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.CommandDispatcher;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Admins;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
-using TgLlmBot.Services.Resources;
 
 namespace TgLlmBot.Commands.SetChatSystemPrompt;
 
 public class SetChatSystemPromptCommandHandler : AbstractCommandHandler<SetChatSystemPromptCommand>
 {
-    private readonly TelegramBotClient _bot;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly IChatAdminVerifier _adminVerifier;
+    private readonly ITelegramCommandResponder _responder;
     private readonly ISystemPromptService _systemPrompt;
 
     public SetChatSystemPromptCommandHandler(
-        TelegramBotClient bot,
         ISystemPromptService systemPrompt,
-        ITelegramMessageStorage storage)
+        IChatAdminVerifier adminVerifier,
+        ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
         ArgumentNullException.ThrowIfNull(systemPrompt);
-        ArgumentNullException.ThrowIfNull(storage);
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(adminVerifier);
+        ArgumentNullException.ThrowIfNull(responder);
         _systemPrompt = systemPrompt;
-        _storage = storage;
+        _adminVerifier = adminVerifier;
+        _responder = responder;
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -40,76 +37,33 @@ public class SetChatSystemPromptCommandHandler : AbstractCommandHandler<SetChatS
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var prompt = command.Arguments;
-            if (string.IsNullOrWhiteSpace(prompt))
+            if (!await _adminVerifier.IsAdminAsync(command.Message, cancellationToken))
             {
-                // Пустая команда раньше молча сбрасывала промпт и отвечала "успешно изменён"
-                var hint = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "⚠️ Напиши текст промпта после команды, например: !chat_role общайся на древнерусском. Сбросить промпт чата - !chat_role_reset",
-                    ParseMode.None,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(hint, command.Self, cancellationToken);
+                await _responder.ReplyAccessDeniedAsync(command.Message, "❌ Только администраторы могут менять системный промпт чата", cancellationToken);
                 return;
             }
 
-            var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
-            if (isAdmin)
+            if (string.IsNullOrWhiteSpace(command.Arguments))
             {
-                await _systemPrompt.SetChatPromptAsync(command.Message.Chat.Id, prompt, cancellationToken);
-                var response = await _bot.SendMessage(
-                    command.Message.Chat,
-                    "✅ Системный промпт чата успешно изменён",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+                // Пустая команда раньше молча сбрасывала промпт и отвечала "успешно изменён"
+                await _responder.ReplyAsync(
+                    command.Message,
+                    $"⚠️ Напиши текст промпта после команды, например: {CommandNames.SetChatPrompt} общайся на древнерусском. Сбросить промпт чата - {CommandNames.ResetChatPrompt}",
+                    ParseMode.None,
+                    cancellationToken);
+                return;
             }
-            else
-            {
-                var response = await _bot.SendPhoto(
-                    command.Message.Chat,
-                    new InputFileStream(new MemoryStream(EmbeddedResources.NoJpg), "no.jpg"),
-                    "❌ Только администраторы могут менять системный промпт чата",
-                    ParseMode.MarkdownV2,
-                    new()
-                    {
-                        MessageId = command.Message.MessageId
-                    },
-                    cancellationToken: cancellationToken);
-                await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
-            }
+
+            await _systemPrompt.SetChatPromptAsync(command.Message.Chat.Id, command.Arguments, cancellationToken);
+            await _responder.ReplyAsync(command.Message, "✅ Системный промпт чата успешно изменён", ParseMode.None, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            var response = await _bot.SendMessage(
-                command.Message.Chat,
-                ex.Message,
-                ParseMode.None,
-                new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
         }
-    }
-
-    private async Task<bool> IsAdminMessageAsync(SetChatSystemPromptCommand command, CancellationToken cancellationToken)
-    {
-        if (command.Message.Chat.Type is ChatType.Group or ChatType.Supergroup && command.Message.From is not null)
-        {
-            var admins = await _bot.GetChatAdministrators(command.Message.Chat, cancellationToken: cancellationToken);
-            return admins.Any(x => x.User.Id == command.Message.From.Id);
-        }
-
-        return true;
     }
 }

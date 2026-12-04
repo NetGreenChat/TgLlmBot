@@ -1,117 +1,98 @@
 using System;
-using System.IO;
-using System.Linq;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
+using TgLlmBot.CommandDispatcher;
 using TgLlmBot.CommandDispatcher.Abstractions;
+using TgLlmBot.Commands.Shared.Admins;
+using TgLlmBot.Commands.Shared.Limits;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.DataAccess.Limits;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
-using TgLlmBot.Services.Resources;
-using TgLlmBot.Services.Telegram.Markdown;
 
 namespace TgLlmBot.Commands.SetLimit;
 
 public class SetLimitCommandHandler : AbstractCommandHandler<SetLimitCommand>
 {
-    private readonly TelegramBotClient _bot;
+    private readonly IChatAdminVerifier _adminVerifier;
     private readonly ILlmLimitsService _limitsService;
-    private readonly ITelegramMarkdownConverter _markdownConverter;
-    private readonly ITelegramMessageStorage _storage;
+    private readonly ITelegramCommandResponder _responder;
 
     public SetLimitCommandHandler(
-        TelegramBotClient bot,
-        ITelegramMessageStorage storage,
         ILlmLimitsService limitsService,
-        ITelegramMarkdownConverter markdownConverter)
+        IChatAdminVerifier adminVerifier,
+        ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(bot);
-        ArgumentNullException.ThrowIfNull(storage);
         ArgumentNullException.ThrowIfNull(limitsService);
-        ArgumentNullException.ThrowIfNull(markdownConverter);
-        _bot = bot;
-        _storage = storage;
+        ArgumentNullException.ThrowIfNull(adminVerifier);
+        ArgumentNullException.ThrowIfNull(responder);
         _limitsService = limitsService;
-        _markdownConverter = markdownConverter;
+        _adminVerifier = adminVerifier;
+        _responder = responder;
     }
 
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public override async Task HandleAsync(SetLimitCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
-        var isAdmin = await IsAdminMessageAsync(command, cancellationToken);
-        if (isAdmin)
+        cancellationToken.ThrowIfCancellationRequested();
+        try
         {
-            if (int.TryParse(command.Arguments, out var limit) && limit >= 0)
+            if (!await _adminVerifier.IsAdminAsync(command.Message, cancellationToken))
             {
-                if (command.Message.ReplyToMessage?.From is not null)
-                {
-                    await _limitsService.SetDailyLimitsAsync(
-                        command.Message.Chat.Id,
-                        command.Message.ReplyToMessage.From.Id,
-                        limit,
-                        cancellationToken);
-                    var replyText = !string.IsNullOrEmpty(command.Message.ReplyToMessage?.From.Username)
-                        ? $"✅ Для пользователя @{command.Message.ReplyToMessage?.From.Username} установлен лимит - {limit:D}"
-                        : "✅ Лимит успешно установлен";
-                    await ReplyWithMarkdownAsync(command, replyText, cancellationToken);
-                }
-                else
-                {
-                    await ReplyWithMarkdownAsync(command, "⚠️ Лимиты устанавливаются через реплай на сообщение того человека, для которого будет установлен лимит", cancellationToken);
-                }
+                await _responder.ReplyAccessDeniedAsync(command.Message, "❌ Только администраторы могут менять лимиты", cancellationToken);
+                return;
             }
-            else
+
+            if (!DailyLimitArgument.TryParse(command.Arguments, out var limit))
             {
-                await ReplyWithMarkdownAsync(command, $"⚠️ Не удалось распарсить лимиты.\nНужно указать целое число от 0 до {int.MaxValue}", cancellationToken);
+                await _responder.ReplyAsync(
+                    command.Message,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"⚠️ Не удалось распарсить лимит. Нужно указать целое число от 0 до {int.MaxValue} или {DailyLimitArgument.RemoveKeyword}, чтобы снять лимит (например: {CommandNames.SetLimit} 5)"),
+                    ParseMode.None,
+                    cancellationToken);
+                return;
             }
-        }
-        else
-        {
-            await HandleNonAdminAsync(command, cancellationToken);
-        }
-    }
 
-    private async Task ReplyWithMarkdownAsync(SetLimitCommand command, string responseText, CancellationToken cancellationToken)
-    {
-        var telegramMarkdown = _markdownConverter.ConvertToSolidTelegramMarkdown(responseText);
-        var response = await _bot.SendMessage(
-            command.Message.Chat,
-            telegramMarkdown,
-            ParseMode.MarkdownV2,
-            new()
+            if (!LimitTarget.TryGetTarget(command.Message, out var target))
             {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
-        await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
-    }
+                await _responder.ReplyAsync(
+                    command.Message,
+                    "⚠️ Лимиты устанавливаются реплаем на сообщение участника, которому нужно установить лимит (не бота и не анонимного администратора)",
+                    ParseMode.None,
+                    cancellationToken);
+                return;
+            }
 
-    private async Task HandleNonAdminAsync(SetLimitCommand command, CancellationToken cancellationToken)
-    {
-        var telegramMarkdown = _markdownConverter.ConvertToSolidTelegramMarkdown("❌ Только администраторы могут менять лимиты");
-        var response = await _bot.SendPhoto(
-            command.Message.Chat,
-            new InputFileStream(new MemoryStream(EmbeddedResources.NoJpg), "no.jpg"),
-            telegramMarkdown,
-            ParseMode.MarkdownV2,
-            new()
+            var chatId = command.Message.Chat.Id;
+            if (limit.IsRemoval)
             {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
-        await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
-    }
+                await _limitsService.RemoveDailyLimitAsync(chatId, target.Id, cancellationToken);
+                await _responder.ReplyAsync(
+                    command.Message,
+                    $"✅ Персональный лимит для пользователя {LimitTarget.Describe(target)} снят",
+                    ParseMode.None,
+                    cancellationToken);
+                return;
+            }
 
-    private async Task<bool> IsAdminMessageAsync(SetLimitCommand command, CancellationToken cancellationToken)
-    {
-        if (command.Message.Chat.Type is ChatType.Group or ChatType.Supergroup && command.Message.From is not null)
-        {
-            var admins = await _bot.GetChatAdministrators(command.Message.Chat, cancellationToken: cancellationToken);
-            return admins.Any(x => x.User.Id == command.Message.From.Id);
+            await _limitsService.SetDailyLimitsAsync(chatId, target.Id, limit.Limit.Value, cancellationToken);
+            await _responder.ReplyAsync(
+                command.Message,
+                string.Create(CultureInfo.InvariantCulture, $"✅ Для пользователя {LimitTarget.Describe(target)} установлен лимит - {limit.Limit.Value:D}"),
+                ParseMode.None,
+                cancellationToken);
         }
-
-        return true;
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await _responder.ReplyWithErrorAsync(command.Message, ex, cancellationToken);
+        }
     }
 }

@@ -1,15 +1,12 @@
 using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Telegram.Bot;
-using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.CommandDispatcher.Abstractions;
-using TgLlmBot.Services.DataAccess.TelegramMessages;
+using TgLlmBot.Commands.Shared.Replies;
 using TgLlmBot.Services.Resources;
 
 namespace TgLlmBot.Commands.Sticker;
@@ -26,27 +23,26 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
         ["hands"] = new(EmbeddedResources.HandsJpg, "hands.jpg")
     }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly string AvailableStickers = string.Join(", ", Stickers.Keys.Order(StringComparer.Ordinal));
+    private readonly ITelegramCommandResponder _responder;
 
-    private readonly TelegramBotClient _bot;
-
-    private readonly ITelegramMessageStorage _storage;
-
-    public SendStickerCommandHandler(ITelegramMessageStorage storage, TelegramBotClient bot)
+    public SendStickerCommandHandler(ITelegramCommandResponder responder)
     {
-        ArgumentNullException.ThrowIfNull(storage);
-        ArgumentNullException.ThrowIfNull(bot);
-        _storage = storage;
-        _bot = bot;
+        ArgumentNullException.ThrowIfNull(responder);
+        _responder = responder;
     }
+
+    /// <summary>
+    ///     Названия доступных стикеров по алфавиту.
+    /// </summary>
+    public static IReadOnlyList<string> StickerNames { get; } = Stickers.Keys.Order(StringComparer.Ordinal).ToArray();
 
     /// <summary>
     ///     Названия доступных стикеров через запятую.
     /// </summary>
-    public static string AvailableStickerNames => AvailableStickers;
+    public static string AvailableStickerNames { get; } = string.Join(", ", StickerNames);
 
     /// <summary>
-    ///     Находит стикер по названию: целиком, без учёта регистра и пробелов по краям.
+    ///     Есть ли стикер с таким названием: целиком, без учёта регистра и пробелов по краям.
     /// </summary>
     public static bool IsKnownSticker(string? name)
     {
@@ -57,31 +53,23 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
     {
         ArgumentNullException.ThrowIfNull(command);
         cancellationToken.ThrowIfCancellationRequested();
-
         if (!Stickers.TryGetValue(command.Arguments.Trim(), out var sticker))
         {
-            var hint = await _bot.SendMessage(
-                command.Message.Chat,
-                $"Стикер отсутствует. Доступные стикеры: {AvailableStickers}",
-                replyParameters: new()
-                {
-                    MessageId = command.Message.MessageId
-                },
-                cancellationToken: cancellationToken);
-            await _storage.StoreMessageAsync(hint, command.Self, cancellationToken);
+            await _responder.ReplyAsync(
+                command.Message,
+                $"Стикер отсутствует. Доступные стикеры: {AvailableStickerNames}",
+                ParseMode.None,
+                cancellationToken);
             return;
         }
 
-        var response = await _bot.SendPhoto(
-            command.Message.Chat,
-            new InputFileStream(new MemoryStream(sticker.Content), sticker.FileName),
-            replyParameters: new()
-            {
-                MessageId = command.Message.MessageId
-            },
-            cancellationToken: cancellationToken);
-
-        await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
+        await _responder.ReplyWithPhotoAsync(
+            command.Message,
+            sticker.Content,
+            sticker.FileName,
+            null,
+            ParseMode.None,
+            cancellationToken);
     }
 
     private sealed record StickerImage(byte[] Content, string FileName);
