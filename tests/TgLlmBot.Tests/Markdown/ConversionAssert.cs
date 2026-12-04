@@ -23,7 +23,8 @@ internal static partial class ConversionAssert
     private static readonly DefaultTelegramMarkdownConverter Converter = new();
 
     /// <summary>
-    ///     Конвертирует в одно сообщение и проверяет, что Telegram его разберёт. Возвращает результат разбора.
+    ///     Конвертирует в одно сообщение и проверяет, что Telegram его разберёт и не выбросит из него ни ссылок,
+    ///     ни спойлеров. Возвращает результат разбора.
     /// </summary>
     public static TelegramParseResult Solid(string markdown)
     {
@@ -31,6 +32,7 @@ internal static partial class ConversionAssert
         AssertCommonInvariants(output);
         var result = TelegramMarkdownV2.Parse(output);
         Assert.True(result.Ok, $"Telegram отверг бы сообщение: {result.Error}\n{output}");
+        AssertLinksAndSpoilersKept(result, output);
         return result;
     }
 
@@ -52,7 +54,8 @@ internal static partial class ConversionAssert
     }
 
     /// <summary>
-    ///     Конвертирует в части и проверяет каждую: корректный MarkdownV2 с видимым текстом, не длиннее лимита.
+    ///     Конвертирует в части и проверяет каждую: корректный MarkdownV2 с видимым текстом, не длиннее лимита,
+    ///     со всеми ссылками и спойлерами.
     /// </summary>
     public static IReadOnlyList<TelegramParseResult> Parts(string markdown, int limit = DefaultLimit)
     {
@@ -72,10 +75,35 @@ internal static partial class ConversionAssert
             Assert.True(part.Length <= Math.Min(limit, TelegramLimit), string.Create(CultureInfo.InvariantCulture, $"Часть длиннее лимита {limit}: {part.Length}\n{part}"));
             var result = TelegramMarkdownV2.Validate(part);
             Assert.True(result.Ok, $"Telegram отверг бы часть: {result.Error}\n{part}");
+            AssertLinksAndSpoilersKept(result, part);
             results.Add(result);
         }
 
         return results;
+    }
+
+    /// <summary>
+    ///     После того как tdlib приведёт сущности к своему виду, все ссылки остаются ссылками, а всё под спойлером -
+    ///     под спойлером (код внутри ссылки съел бы ссылку, код внутри спойлера - спойлер).
+    /// </summary>
+    private static void AssertLinksAndSpoilersKept(TelegramParseResult result, string message)
+    {
+        var shown = TelegramSentEntities.Fix(result.Entities);
+        foreach (var entity in result.Entities)
+        {
+            if (entity.Type == TelegramParsedEntityType.TextUrl)
+            {
+                Assert.True(shown.Contains(entity), $"Telegram выбросил бы ссылку «{result.Text.Substring(entity.Offset, entity.Length)}»\n{message}");
+            }
+            else if (entity.Type == TelegramParsedEntityType.Spoiler)
+            {
+                for (var position = entity.Offset; position < entity.Offset + entity.Length; position++)
+                {
+                    var hidden = char.IsWhiteSpace(result.Text[position]) || shown.Exists(spoiler => spoiler.Type == TelegramParsedEntityType.Spoiler && spoiler.Offset <= position && position < spoiler.Offset + spoiler.Length);
+                    Assert.True(hidden, $"Telegram снял бы спойлер с «{result.Text[position]}» на позиции {position}\n{message}");
+                }
+            }
+        }
     }
 
     /// <summary>

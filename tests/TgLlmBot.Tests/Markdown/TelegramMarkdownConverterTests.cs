@@ -628,6 +628,46 @@ public class TelegramMarkdownConverterTests
         Assert.Contains(result.Entities, static entity => entity.Type == TelegramParsedEntityType.Italic);
     }
 
+    // ---- Код внутри ссылки и спойлера: ссылка и спойлер остаются ----
+
+    [Theory]
+    [InlineData("[`src/x.cs`](https://example.com/src/x.cs)", "src/x.cs")]
+    [InlineData("См. [файл `y.cs`](https://example.com/y) рядом", "файл y.cs")]
+    [InlineData("**[`z.cs`](https://example.com/z)**", "z.cs")]
+    [InlineData("<a href=\"https://example.com/h\"><code>h.cs</code></a>", "h.cs")]
+    public void CodeInsideLink_KeepsLink(string markdown, string linkText)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        // Так сущности увидит получатель: код поверх всей ссылки Telegram оставил бы вместо неё
+        var shown = TelegramSentEntities.Fix(result.Entities);
+        Assert.Contains(shown, entity => entity.Type == TelegramParsedEntityType.TextUrl && result.Text.Substring(entity.Offset, entity.Length) == linkText);
+    }
+
+    [Theory]
+    [InlineData("Ответ: ||`42`||", "42")]
+    [InlineData("||ответ `43` тут||", "ответ 43 тут")]
+    [InlineData("||**`44`**||", "44")]
+    [InlineData("<tg-spoiler><code>45</code></tg-spoiler>", "45")]
+    [InlineData("<tg-spoiler><pre>46\n47</pre></tg-spoiler>", "46\n47")]
+    public void CodeInsideSpoiler_StaysHidden(string markdown, string hidden)
+    {
+        ArgumentNullException.ThrowIfNull(hidden);
+        var result = ConversionAssert.Convert(markdown);
+
+        // Код не может быть частью спойлера: Telegram снял бы спойлер со всего, что было кодом
+        var shown = TelegramSentEntities.Fix(result.Entities);
+        var start = result.Text.IndexOf(hidden, StringComparison.Ordinal);
+        Assert.True(start >= 0, result.Text);
+        for (var i = start; i < start + hidden.Length; i++)
+        {
+            var position = i;
+            Assert.True(
+                char.IsWhiteSpace(result.Text[position]) || shown.Any(entity => entity.Type == TelegramParsedEntityType.Spoiler && entity.Offset <= position && position < entity.Offset + entity.Length),
+                $"Символ «{result.Text[position]}» на позиции {position} не под спойлером: «{result.Text}»");
+        }
+    }
+
     // ---- Неизвестное выделение показывается как написано ----
 
     [Fact]

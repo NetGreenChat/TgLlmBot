@@ -38,10 +38,16 @@ internal sealed class TelegramMarkdownRenderer
     private const string ThematicBreakText = "---";
     private const int MaxBreakPriority = 999;
     private const int MaxLanguageLength = 32;
+    private const string PreHtmlTag = "pre";
 
     private readonly FormattedTextBuilder _builder = new();
     private readonly List<(string Name, EntityHandle Handle)> _openHtmlTags = [];
     private bool _htmlSpacePending;
+
+    /// <summary>
+    ///     Сколько тегов <c>&lt;pre&gt;</c> среди <see cref="_openHtmlTags" />.
+    /// </summary>
+    private int _openHtmlPreCount;
 
     private TelegramMarkdownRenderer()
     {
@@ -584,8 +590,9 @@ internal sealed class TelegramMarkdownRenderer
     private void AppendHtmlText(string rawText, bool decode)
     {
         var text = decode ? WebUtility.HtmlDecode(rawText) : rawText;
-        if (_builder.IsInsidePre)
+        if (_openHtmlPreCount > 0)
         {
+            // В <pre> пробелы и переводы строк значимы - даже если блока кода нет (внутри ссылки или спойлера)
             _builder.Append(text);
             return;
         }
@@ -684,6 +691,10 @@ internal sealed class TelegramMarkdownRenderer
         // Теги без форматирования тоже запоминаются: иначе их закрывающий тег закрыл бы чужой открытый тег с тем же именем
         var handle = formatting is { } value ? _builder.Open(value.Type, value.Argument) : default;
         _openHtmlTags.Add((tag.Name, handle));
+        if (tag.Name == PreHtmlTag)
+        {
+            _openHtmlPreCount++;
+        }
     }
 
     private void RenderHtmlImage(HtmlTag tag)
@@ -709,6 +720,11 @@ internal sealed class TelegramMarkdownRenderer
             {
                 var handle = _openHtmlTags[i].Handle;
                 _openHtmlTags.RemoveAt(i);
+                if (name == PreHtmlTag)
+                {
+                    _openHtmlPreCount--;
+                }
+
                 _builder.Close(handle);
                 return;
             }
@@ -723,6 +739,7 @@ internal sealed class TelegramMarkdownRenderer
         }
 
         _openHtmlTags.Clear();
+        _openHtmlPreCount = 0;
         _htmlSpacePending = false;
     }
 
