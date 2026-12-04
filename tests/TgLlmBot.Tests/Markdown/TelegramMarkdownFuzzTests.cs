@@ -13,13 +13,14 @@ public class TelegramMarkdownFuzzTests
     [
         "слово", "text", "код", "value", "Привет", "x", "1.5", "2024", "a_b", "C#", "C++", "v1.2.3", "50%", "👍", "👨‍👩‍👧", "🏳️‍🌈", "e.g.", "(note)", "[1]", "{x}",
         "a|b", "~", ">", "#tag", "+1", "-1", "=", "!", "\\", "path\\to", "std::vec", "&amp;", "&lt;b&gt;", "$x_{i}$", "*", "_", "`", "**", "__", "||", "a || b",
-        "<br>", "<b>b</b>", "<i>", "</u>", "<a href=\"https://x.y/(a)\">"
+        "<br>", "<b>b</b>", "<i>", "</u>", "<a href=\"https://x.y/(a)\">", "Task<T>", "List<int>", "<Enter>", "<pod-name>", "</T>", "<input type=\"text\">"
     ];
 
     private static readonly string[] Soup =
     [
         "_", "*", "[", "]", "(", ")", "~", "`", ">", "#", "+", "-", "=", "|", "{", "}", ".", "!", "\\", " ", " ", "\n", "\n\n", "a", "b", "я", "1", "👍", "<", "&",
-        ":", "\"", "'", "    ", "- ", "1. ", "> ", "```", "~~", "||", "**", "__", "<b>", "</b>", "&amp;", "http://x.y", "\t", "​", "\r\n", "- [x] ", "| a |"
+        ":", "\"", "'", "    ", "- ", "1. ", "> ", "```", "~~", "||", "**", "__", "<b>", "</b>", "&amp;", "http://x.y", "\t", "​", "\r\n", "- [x] ", "| a |",
+        "<T>", "</T>", "<x y=\"1\">", "7. "
     ];
 
     [Theory]
@@ -127,7 +128,7 @@ public class TelegramMarkdownFuzzTests
 
     private static string Block(DeterministicRandom random, int depth)
     {
-        switch (random.Next(depth > 2 ? 2 : 11))
+        switch (random.Next(depth > 2 ? 2 : 12))
         {
             case 0:
             case 1:
@@ -187,6 +188,9 @@ public class TelegramMarkdownFuzzTests
                 return "---";
             case 9:
                 return "<div>\n<b>html</b> " + Inline(random, 2) + "\n</div>";
+            case 10:
+                // Строка из одного незнакомого тега: не HTML-блок, а текст
+                return (random.Next(2) == 0 ? "<filename>" : "</T>") + "\n" + Inline(random, 0) + "\n" + Inline(random, 0);
             default:
                 return "    indented code `x`";
         }

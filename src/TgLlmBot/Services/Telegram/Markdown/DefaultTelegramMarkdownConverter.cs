@@ -14,7 +14,8 @@ namespace TgLlmBot.Services.Telegram.Markdown;
 ///     В конвейере Markdig только то, что имеет смысл в Telegram: спойлеры, зачёркивание, таблицы, чек-листы,
 ///     автоссылки, GitHub-алерты. Расширения, которым в Telegram ничего не соответствует и которые молча съедают текст
 ///     (generic attributes съедал <c>{username}</c> и аргументы LaTeX, custom containers - <c>std::vector</c>,
-///     list extras - инициалы «J. K.», definition lists - термин), не подключаются.
+///     list extras - инициалы «J. K.», definition lists - термин), не подключаются. HTML-блок открывается только
+///     известным тегом: строка <c>&lt;filename&gt;</c> или <c>&lt;T&gt;</c> - это текст, а не HTML.
 /// </remarks>
 public class DefaultTelegramMarkdownConverter : ITelegramMarkdownConverter
 {
@@ -25,6 +26,7 @@ public class DefaultTelegramMarkdownConverter : ITelegramMarkdownConverter
 
     private static readonly MarkdownPipeline MarkdownPipeline = new MarkdownPipelineBuilder()
         .UseSpoilers()
+        .UseKnownHtmlBlocks()
         .UseAlertBlocks()
         .UseEmphasisExtras(EmphasisExtraOptions.Strikethrough)
         .UseGridTables()

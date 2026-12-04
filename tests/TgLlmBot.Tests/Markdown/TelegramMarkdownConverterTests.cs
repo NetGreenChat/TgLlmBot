@@ -506,6 +506,49 @@ public class TelegramMarkdownConverterTests
         ConversionAssert.Parts(markdown, 16);
     }
 
+    // ---- Незнакомый тег - это текст ----
+
+    [Theory]
+    [InlineData("Используйте Task<T>, а не List<int>.", "Используйте Task<T>, а не List<int>.")]
+    [InlineData("Нажмите <Enter>, потом <Ctrl>+<C>.", "Нажмите <Enter>, потом <Ctrl>+<C>.")]
+    [InlineData("kubectl logs <pod-name> -n <namespace>", "kubectl logs <pod-name> -n <namespace>")]
+    [InlineData("Добавьте <input type=\"text\" name=\"q\"> в </form>", "Добавьте <input type=\"text\" name=\"q\"> в </form>")]
+    [InlineData("**Option<T>** и *Result<T, E>*", "Option<T> и Result<T, E>")]
+    [InlineData("<b>Task<int></b> &amp; <K extends keyof T>", "Task<int> & <K extends keyof T>")]
+    public void UnknownHtmlTag_IsShownAsWritten(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("Откройте файл:\n\n<filename>\nи найдите строку\nс настройками", "Откройте файл:\n\n<filename>\nи найдите строку\nс настройками")]
+    [InlineData("<T>\n\nтекст", "<T>\n\nтекст")]
+    [InlineData("</Enter>\nстрока\nещё строка", "</Enter>\nстрока\nещё строка")]
+    [InlineData("<style>\nbody { margin: 0; }\n</style>", "<style>\nbody { margin: 0; }\n</style>")]
+    public void LineWithUnknownTag_DoesNotStartHtmlBlock(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Fact]
+    public void LineWithUnknownTag_KeepsMarkdownBelow()
+    {
+        var result = ConversionAssert.Convert("<Enter>\n**жирный**\n_курсив_");
+
+        Assert.Equal("<Enter>\nжирный\nкурсив", result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Bold, "жирный");
+        AssertEntity(result, TelegramParsedEntityType.Italic, "курсив");
+    }
+
+    [Theory]
+    [InlineData("<div>\nUse List<int> here\n</div>", "Use List<int> here")]
+    [InlineData("<p>Press <kbd>Ctrl</kbd> + <Enter></p>", "Press Ctrl + <Enter>")]
+    [InlineData("| Тип | Пример |\n|---|---|\n| Task<T> | List<int> и <br> <b>b</b> |", "Тип | Пример\nTask<T> | List<int> и   b")]
+    public void UnknownHtmlTag_IsTextInsideHtmlAndTables(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
     [Fact]
     public void HtmlBlock_ManyUnclosedTags_IsLinear()
     {
