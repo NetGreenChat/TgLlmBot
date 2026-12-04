@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types.Enums;
 using TgLlmBot.Services.Telegram.TypingStatus;
 
@@ -24,22 +25,29 @@ namespace TgLlmBot.BackgroundServices;
 /// </remarks>
 public partial class TypingStatusBackgroundService : BackgroundService
 {
-    private const int TypingIntervalMs = 4_000;
+    /// <summary>
+    ///     Как часто продлевать статус: Telegram держит его 5 секунд.
+    /// </summary>
+    private static readonly TimeSpan TypingInterval = TimeSpan.FromSeconds(4);
 
-    private readonly TelegramBotClient _bot;
+    private readonly ITelegramBotClient _bot;
     private readonly ILogger<TypingStatusBackgroundService> _logger;
     private readonly ITypingStatusQueues _queues;
+    private readonly TimeProvider _timeProvider;
 
     public TypingStatusBackgroundService(
         ITypingStatusQueues queues,
-        TelegramBotClient bot,
+        ITelegramBotClient bot,
+        TimeProvider timeProvider,
         ILogger<TypingStatusBackgroundService> logger)
     {
         ArgumentNullException.ThrowIfNull(queues);
         ArgumentNullException.ThrowIfNull(bot);
+        ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(logger);
         _queues = queues;
         _bot = bot;
+        _timeProvider = timeProvider;
         _logger = logger;
     }
 
@@ -66,46 +74,57 @@ public partial class TypingStatusBackgroundService : BackgroundService
 
     /// <remarks>
     ///     Состояние печати чата живёт здесь, в локальных переменных воркера, и больше нигде:
-    ///     трогать его может только этот цикл, поэтому ни словаря, ни блокировок не нужно.
+    ///     трогать его может только этот цикл, поэтому ни блокировок, ни общих словарей не нужно.
     ///     Печать держится, пока есть хотя бы одна незакрытая просьба: в одном чате они приходят
     ///     от нескольких источников одновременно, и выключение одной не должно гасить остальные.
+    ///     У каждой темы форума индикатор свой, поэтому и состояние - своё на каждую тему.
     /// </remarks>
-    [SuppressMessage("Reliability", "CA2025:Ensure tasks using 'IDisposable' instances complete before the instances are disposed")]
-    [SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope")]
     private async Task ProcessChatQueueAsync(
         long chatId,
         ChannelReader<TypingCommand> reader,
         CancellationToken stoppingToken)
     {
-        CancellationTokenSource? cts = null;
-        Task? typing = null;
-        var requests = new HashSet<Guid>();
+        // Ключ - тема форума; 0 - чат без темы
+        var loops = new Dictionary<int, TypingLoop>();
         try
         {
             await foreach (var command in reader.ReadAllAsync(stoppingToken))
             {
+                var topicKey = command.MessageThreadId ?? 0;
+                if (!loops.TryGetValue(topicKey, out var loop))
+                {
+                    if (!command.IsTyping)
+                    {
+                        // Повторный стоп уже погашенной просьбы - штатный случай
+                        continue;
+                    }
+
+                    loop = new();
+                    loops.Add(topicKey, loop);
+                }
+
                 if (command.IsTyping)
                 {
-                    requests.Add(command.RequestId);
+                    loop.Requests.Add(command.RequestId);
                 }
                 else
                 {
                     // Повторный стоп той же просьбы - штатный случай, множество его просто не заметит
-                    requests.Remove(command.RequestId);
+                    loop.Requests.Remove(command.RequestId);
                 }
 
                 // Уже печатаем или уже молчим - команда ничего не меняет
-                if (requests.Count > 0 && typing is null)
+                if (loop.Requests.Count > 0 && !loop.IsRunning)
                 {
-                    cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    typing = RunTypingAsync(chatId, cts.Token);
+                    var messageThreadId = command.MessageThreadId;
+                    loop.Start(ct => RunTypingAsync(chatId, messageThreadId, ct), stoppingToken);
                 }
-                else if (requests.Count is 0 && typing is not null)
+                else if (loop.Requests.Count is 0)
                 {
-                    await StopTypingAsync(cts!, typing);
-                    cts = null;
-                    typing = null;
-                    LogRemovedTypingState(chatId);
+                    await loop.StopAsync();
+                    loop.Dispose();
+                    loops.Remove(topicKey);
+                    LogRemovedTypingState(chatId, command.MessageThreadId);
                 }
             }
         }
@@ -115,68 +134,66 @@ public partial class TypingStatusBackgroundService : BackgroundService
         }
         finally
         {
-            if (typing is not null)
+            foreach (var loop in loops.Values)
             {
-                await StopTypingAsync(cts!, typing);
+                await loop.StopAsync();
+                loop.Dispose();
             }
         }
     }
 
-    /// <summary>
-    ///     Гасит цикл печати и дожидается его выхода, прежде чем освободить его токен.
-    /// </summary>
     /// <remarks>
-    ///     Ожидание здесь принципиально: освободить CTS раньше, чем цикл его отпустил, - значит
-    ///     получить <see cref="ObjectDisposedException" /> из его же await. Ждём только свой чат.
+    ///     Цикл живёт до отмены. Временная неудача - таймаут, сетевая ошибка, лимит Telegram - только
+    ///     логируется: раньше она выкидывала из цикла, и до следующей просьбы чат оставался без
+    ///     индикатора, хотя ответ ещё генерировался. А вот отказ самого Telegram (бота выгнали из чата,
+    ///     у него нет прав, темы нет) за 4 секунды не пройдёт - на нём цикл заканчивается, а не пишет
+    ///     ошибку каждые 4 секунды до конца ответа.
     /// </remarks>
-    private static async Task StopTypingAsync(CancellationTokenSource cts, Task typing)
+    private async Task RunTypingAsync(long chatId, int? messageThreadId, CancellationToken ct)
     {
-        await cts.CancelAsync();
-        // RunTypingAsync не выпускает исключений наружу, так что ожидание безопасно
-        await typing;
-        cts.Dispose();
-    }
-
-    /// <remarks>
-    ///     Цикл живёт до отмены. Неудачная отправка - таймаут, сетевая ошибка, лимит Telegram -
-    ///     только логируется: раньше она выкидывала из цикла, и до следующей просьбы чат
-    ///     оставался без индикатора, хотя ответ ещё генерировался.
-    /// </remarks>
-    private async Task RunTypingAsync(long chatId, CancellationToken ct)
-    {
-        LogTypingActionStarted(chatId);
+        LogTypingActionStarted(chatId, messageThreadId);
 
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(TypingIntervalMs));
-
-            // отправляем тайпинг статус сразу
-            await SendTypingRequest(chatId, ct);
-
-            while (await timer.WaitForNextTickAsync(ct))
+            using var timer = new PeriodicTimer(TypingInterval, _timeProvider);
+            do
             {
-                // каждые 4 секунды продлеваем тайпинг статус
-                await SendTypingRequest(chatId, ct);
+                if (!await TrySendTypingRequestAsync(chatId, messageThreadId, ct))
+                {
+                    return;
+                }
             }
+            while (await timer.WaitForNextTickAsync(ct));
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            // цикл погасили
+        }
     }
 
+    /// <returns><see langword="false" />, если Telegram отказал так, что повторять бессмысленно.</returns>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
-    private async Task SendTypingRequest(long chatId, CancellationToken ct)
+    private async Task<bool> TrySendTypingRequestAsync(long chatId, int? messageThreadId, CancellationToken ct)
     {
         try
         {
-            await _bot.SendChatAction(chatId, ChatAction.Typing, cancellationToken: ct);
-            LogTypingActionSent(chatId);
+            await _bot.SendChatAction(chatId, ChatAction.Typing, messageThreadId, cancellationToken: ct);
+            LogTypingActionSent(chatId, messageThreadId);
+            return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
+        catch (ApiRequestException ex) when (ex.ErrorCode is 400 or 403)
+        {
+            LogTypingRejected(chatId, messageThreadId, ex.ErrorCode, ex.Message);
+            return false;
+        }
         catch (Exception ex)
         {
-            LogFailedToSendChatActionToChat(chatId, ex);
+            LogFailedToSendChatAction(chatId, messageThreadId, ex);
+            return true;
         }
     }
 
@@ -186,15 +203,67 @@ public partial class TypingStatusBackgroundService : BackgroundService
     [LoggerMessage(LogLevel.Information, "Typing Service Stopped")]
     partial void LogTypingStatusWorkerStopped();
 
-    [LoggerMessage(LogLevel.Debug, "Started typing loop for chat {chatId}")]
-    partial void LogTypingActionStarted(long chatId);
+    [LoggerMessage(LogLevel.Debug, "Started typing loop for chat {ChatId}, topic {MessageThreadId}")]
+    partial void LogTypingActionStarted(long chatId, int? messageThreadId);
 
-    [LoggerMessage(LogLevel.Debug, "Stopped typing loop for chat {chatId}")]
-    partial void LogRemovedTypingState(long chatId);
+    [LoggerMessage(LogLevel.Debug, "Stopped typing loop for chat {ChatId}, topic {MessageThreadId}")]
+    partial void LogRemovedTypingState(long chatId, int? messageThreadId);
 
-    [LoggerMessage(LogLevel.Trace, "Sent typing action to {chatId}")]
-    partial void LogTypingActionSent(long chatId);
+    [LoggerMessage(LogLevel.Trace, "Sent typing action to chat {ChatId}, topic {MessageThreadId}")]
+    partial void LogTypingActionSent(long chatId, int? messageThreadId);
 
-    [LoggerMessage(LogLevel.Error, "Error sending typing action to {chatId}")]
-    partial void LogFailedToSendChatActionToChat(long chatId, Exception ex);
+    [LoggerMessage(LogLevel.Warning, "Telegram rejected typing action for chat {ChatId}, topic {MessageThreadId} ({ErrorCode}: {Reason}); typing loop stopped")]
+    partial void LogTypingRejected(long chatId, int? messageThreadId, int errorCode, string reason);
+
+    [LoggerMessage(LogLevel.Warning, "Error sending typing action to chat {ChatId}, topic {MessageThreadId}")]
+    partial void LogFailedToSendChatAction(long chatId, int? messageThreadId, Exception ex);
+
+    /// <summary>
+    ///     Цикл печати одной темы чата вместе с просьбами, которые его держат.
+    /// </summary>
+    private sealed class TypingLoop : IDisposable
+    {
+        private CancellationTokenSource? _cts;
+        private Task? _loop;
+
+        public HashSet<Guid> Requests { get; } = [];
+
+        /// <summary>
+        ///     Цикл запущен. Он мог и закончиться сам после отказа Telegram - тогда новые просьбы
+        ///     его не перезапускают, пока все текущие не будут погашены.
+        /// </summary>
+        public bool IsRunning => _loop is not null;
+
+        public void Dispose()
+        {
+            _cts?.Dispose();
+            _cts = null;
+        }
+
+        public void Start(Func<CancellationToken, Task> run, CancellationToken stoppingToken)
+        {
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            _loop = run(_cts.Token);
+        }
+
+        /// <summary>
+        ///     Гасит цикл печати и дожидается его выхода, прежде чем освободить его токен.
+        /// </summary>
+        /// <remarks>
+        ///     Ожидание здесь принципиально: освободить CTS раньше, чем цикл его отпустил, - значит
+        ///     получить <see cref="ObjectDisposedException" /> из его же await. Ждём только свою тему.
+        /// </remarks>
+        public async Task StopAsync()
+        {
+            if (_cts is null || _loop is null)
+            {
+                return;
+            }
+
+            await _cts.CancelAsync();
+            // RunTypingAsync не выпускает исключений наружу, так что ожидание безопасно
+            await _loop;
+            _loop = null;
+        }
+    }
 }

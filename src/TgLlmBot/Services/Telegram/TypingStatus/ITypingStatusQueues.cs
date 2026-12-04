@@ -20,6 +20,11 @@ public interface ITypingStatusQueues
     IReadOnlyDictionary<long, ChannelReader<TypingCommand>> Readers { get; }
 
     /// <summary>
+    ///     Очереди уже завершены (<see cref="Complete" />): приложение останавливается.
+    /// </summary>
+    bool IsCompleted { get; }
+
+    /// <summary>
     ///     Помещает команду в очередь её чата.
     /// </summary>
     /// <returns>
