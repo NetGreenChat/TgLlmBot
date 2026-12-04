@@ -98,8 +98,8 @@ public partial class DefaultMediaDescriber : IMediaDescriber
     private const string StaticFrameNote =
         "Это один статический кадр движущегося вложения, движение по нему не видно - описывай то, что есть на кадре.";
 
-    private const string RenderedFramesNote =
-        "Тебе показаны кадры анимации по порядку, от начала до конца, - это вся анимация целиком. "
+    private const string RenderedAnimationNote =
+        "Анимированный стикер перерисован в короткое видео - это вся анимация целиком, от начала до конца. "
         + "Белый фон получился при отрисовке, частью стикера он не является: фон описывать не нужно.";
 
     private const string TransparentBackgroundNote =
@@ -263,8 +263,9 @@ public partial class DefaultMediaDescriber : IMediaDescriber
         {
             case PreparedMediaKind.Image:
                 return request.IsAnimated ? StaticFrameNote : null;
-            case PreparedMediaKind.RenderedFrames:
-                return RenderedFramesNote;
+            case PreparedMediaKind.VideoFile when request.Media.Animation is not null:
+                // Видео собрано из кадров анимированного стикера, отрисованных у себя на белом
+                return RenderedAnimationNote;
             case PreparedMediaKind.VideoFile:
                 return request.Kind is DbMediaKind.Sticker ? TransparentBackgroundNote : VideoFileNote;
             default:

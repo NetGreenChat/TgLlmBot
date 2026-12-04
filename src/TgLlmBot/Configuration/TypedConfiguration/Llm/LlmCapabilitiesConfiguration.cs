@@ -32,14 +32,15 @@ public sealed class LlmCapabilitiesConfiguration
 
     /// <summary>
     ///     Видит ли модель подготовленное вложение такого вида: картинка требует
-    ///     <see cref="Image" />, файл видео и цепочка отрендеренных кадров - <see cref="Video" />.
+    ///     <see cref="Image" />, файл видео (в том числе собранный из кадров анимированного
+    ///     стикера) - <see cref="Video" />.
     /// </summary>
     public bool Supports(PreparedMediaKind kind)
     {
         return kind switch
         {
             PreparedMediaKind.Image => Image,
-            PreparedMediaKind.VideoFile or PreparedMediaKind.RenderedFrames => Video,
+            PreparedMediaKind.VideoFile => Video,
             _ => false
         };
     }

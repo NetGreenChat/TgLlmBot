@@ -25,7 +25,7 @@ namespace TgLlmBot.Services.Media;
 ///         Способов три. Картинка уходит как есть. Видео (WEBM видео-стикеров, MP4 гифок и видео)
 ///         уходит файлом целиком: декодировать его и нарезать кадры будет сервер модели, у которого
 ///         на это есть и OpenCV, и вычислительные ресурсы. Анимированный стикер (TGS) не откроет ни
-///         один декодер видео, поэтому его кадры рисуются здесь, на месте.
+///         один декодер видео, поэтому его кадры рисуются здесь, на месте, и собираются в MJPEG-AVI.
 ///         Если с основным файлом не сложилось, в дело идёт статическое превью от Telegram:
 ///         один кадр в истории всё равно лучше, чем "разглядеть не удалось".
 ///     </para>
@@ -125,13 +125,14 @@ public partial class DefaultMediaPreparer : IMediaPreparer
         var format = downloaded.Value.Format;
         if (format is MediaFormat.LottieSticker)
         {
-            var rendered = _renderer.Render(content);
+            // Кадры, отрисованные у себя, уходят модели обычным видеофайлом
+            var rendered = await _renderer.RenderAsync(content, cancellationToken);
             if (rendered.IsFailed)
             {
                 return Result<PreparedMedia>.Fail();
             }
 
-            return Result<PreparedMedia>.Success(PreparedMedia.RenderedFrames(rendered.Value));
+            return Result<PreparedMedia>.Success(PreparedMedia.RenderedVideo(rendered.Value));
         }
 
         // Настоящий GIF среди движущихся вложений тоже отдаём как видео: media type в data-url

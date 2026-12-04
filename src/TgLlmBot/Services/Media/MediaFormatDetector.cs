@@ -9,7 +9,7 @@ namespace TgLlmBot.Services.Media;
 ///     Telegram про формат скачанного файла не рассказывает, а vLLM разбирается сам: картинки
 ///     открывает через PIL, видео - через OpenCV, media type из data-url при этом игнорирует.
 ///     Формат мы всё равно определяем сами: от него зависит, что именно показывать модели -
-///     картинку, файл видео целиком или кадры, отрендеренные из Lottie-анимации у себя.
+///     картинку, файл видео целиком или видео, собранное из кадров Lottie-анимации, отрисованных у себя.
 /// </remarks>
 public static class MediaFormatDetector
 {
@@ -24,12 +24,6 @@ public static class MediaFormatDetector
     ///     Своего media type у TGS нет: это обычный gzip, внутри которого лежит Lottie-JSON.
     /// </summary>
     public const string LottieStickerMediaType = "application/gzip";
-
-    /// <summary>
-    ///     Media type цепочки кадров: по нему vLLM понимает, что в data-url лежит не один файл,
-    ///     а несколько JPEG через запятую, и собирает из них видео.
-    /// </summary>
-    public const string JpegFramesMediaType = "video/jpeg";
 
     private static ReadOnlySpan<byte> PngSignature => [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
