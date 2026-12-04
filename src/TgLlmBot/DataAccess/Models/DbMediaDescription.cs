@@ -3,11 +3,13 @@ using System;
 namespace TgLlmBot.DataAccess.Models;
 
 /// <summary>
-///     Кэш описаний вложений, ключ - стабильный идентификатор файла в Telegram.
+///     Кэш описаний вложений, ключ - чат и стабильный идентификатор файла в Telegram.
 /// </summary>
 /// <remarks>
 ///     Один и тот же мем или стикер прилетает в чат десятки раз. Модель тратит на картинку
 ///     заметно больше времени, чем стоит поход в базу, поэтому повторы описываются один раз.
+///     Кэш у каждого чата свой: описание пишется с оглядкой на историю чата, и в чужой чат
+///     её подробности попадать не должны.
 /// </remarks>
 public class DbMediaDescription
 {
@@ -15,13 +17,19 @@ public class DbMediaDescription
     {
     }
 
-    public DbMediaDescription(string fileUniqueId, string description, bool isFallback, DateTime createdAt)
+    public DbMediaDescription(long chatId, string fileUniqueId, string description, bool isFallback, DateTime createdAt)
     {
+        ChatId = chatId;
         FileUniqueId = fileUniqueId;
         Description = description;
         IsFallback = isFallback;
         CreatedAt = createdAt;
     }
+
+    /// <summary>
+    ///     Чат, в истории которого описание было снято.
+    /// </summary>
+    public long ChatId { get; set; }
 
     public string FileUniqueId { get; set; } = default!;
     public string Description { get; set; } = default!;

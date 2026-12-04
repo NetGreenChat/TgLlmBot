@@ -41,7 +41,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     /// <summary>
     ///     Сообщения, задания по которым подчистка уже переставила в очередь и которые ещё не разобраны.
     /// </summary>
-    private readonly ConcurrentDictionary<(long ChatId, int MessageId), byte> _sweptMessages = new();
+    private readonly ConcurrentDictionary<Guid, byte> _sweptMessages = new();
 
     private readonly TimeProvider _timeProvider;
 
@@ -123,7 +123,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         {
             try
             {
-                var unfinishedMessages = await _storage.SelectMessagesWithUnfinishedMediaAsync(stoppingToken);
+                var unfinishedMessages = await _storage.SelectMessagesWithUnfinishedMediaAsync([.. _queues.Readers.Keys], stoppingToken);
                 var requeued = 0;
                 foreach (var unfinishedMessage in unfinishedMessages)
                 {
@@ -132,7 +132,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                         continue;
                     }
 
-                    var key = (unfinishedMessage.ChatId, unfinishedMessage.MessageId);
+                    var key = unfinishedMessage.Id;
                     if (!_sweptMessages.TryAdd(key, 0))
                     {
                         continue;
@@ -224,7 +224,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         try
         {
             // Перечитываем строку из базы: статус вложений могли изменить соседние задания
-            var row = await _storage.SelectMessageAsync(job.ChatId, job.MessageId, cancellationToken);
+            var row = await _storage.SelectMessageByIdAsync(job.StoredMessageId, cancellationToken);
             if (row is null)
             {
                 return;
@@ -256,7 +256,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
                     historyLoaded = true;
                 }
 
-                var description = await DescribeAsync(media, relatedText, historyTranscript, cancellationToken);
+                var description = await DescribeAsync(row.ChatId, media, relatedText, historyTranscript, cancellationToken);
                 if (description is not null)
                 {
                     media.ShortDescription = Truncate(description, MediaDescriptionLimits.ShortMaxLength);
@@ -285,7 +285,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         {
             // Задание разобрано - подчистка снова вправе переставить сообщение, если что-то
             // осталось Pending (например, упали посреди обработки)
-            _sweptMessages.TryRemove((job.ChatId, job.MessageId), out _);
+            _sweptMessages.TryRemove(job.StoredMessageId, out _);
         }
     }
 
@@ -295,6 +295,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
     /// </summary>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     private async Task<string?> DescribeAsync(
+        long chatId,
         DbChatMessageMedia media,
         string? relatedText,
         string? historyTranscript,
@@ -321,7 +322,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         CachedMediaDescription? cached = null;
         if (media.Kind is DbMediaKind.Sticker)
         {
-            var lookup = await _descriptionCache.TryGetAsync(media.FileUniqueId, cancellationToken);
+            var lookup = await _descriptionCache.TryGetAsync(chatId, media.FileUniqueId, cancellationToken);
             cached = lookup.IsFailed ? null : lookup.Value;
         }
 
@@ -375,6 +376,7 @@ public partial class MediaRecognitionBackgroundService : BackgroundService
         if (media.Kind is DbMediaKind.Sticker)
         {
             await _descriptionCache.StoreAsync(
+                chatId,
                 media.FileUniqueId,
                 described.Value,
                 prepared.Value.IsThumbnailFallback,

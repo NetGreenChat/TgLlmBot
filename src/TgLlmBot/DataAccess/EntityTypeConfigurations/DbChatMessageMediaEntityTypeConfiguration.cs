@@ -20,6 +20,8 @@ public class DbChatMessageMediaEntityTypeConfiguration : IEntityTypeConfiguratio
         builder.Property(x => x.ThumbnailFileId).HasMaxLength(256);
         builder.Property(x => x.Emoji).HasMaxLength(32);
         builder.Property(x => x.SetName).HasMaxLength(128);
+        builder.Property(x => x.FileName).HasMaxLength(256);
+        builder.Property(x => x.MimeType).HasMaxLength(128);
         // Сжатое описание ограничено по построению, поэтому обычная varchar с запасом
         builder.Property(x => x.ShortDescription).HasMaxLength(MediaDescriptionLimits.ShortMaxLength * 2);
         // Перечисления строками: в базу чаще всего смотрят глазами, а не джойнят по ним
@@ -42,12 +44,10 @@ public class DbChatMessageMediaEntityTypeConfiguration : IEntityTypeConfiguratio
             })
             .HasDatabaseName("idx_chatmessagemedia_chatmessageid_order");
 
-        // Поиск недоделанного хвоста: ещё не распознанных вложений
-        builder.HasIndex(e => e.Status)
-            .HasDatabaseName("idx_chatmessagemedia_status");
-
-        // Переиспользование описаний одного и того же файла
-        builder.HasIndex(e => e.FileUniqueId)
-            .HasDatabaseName("idx_chatmessagemedia_fileuniqueid");
+        // Поиск недоделанного хвоста: ещё не распознанных вложений. Частичный индекс - готовых
+        // вложений на порядки больше, а подчистке интересны только ждущие
+        builder.HasIndex(e => e.ChatMessageId)
+            .HasDatabaseName("idx_chatmessagemedia_pending")
+            .HasFilter("\"Status\" = 'Pending'");
     }
 }

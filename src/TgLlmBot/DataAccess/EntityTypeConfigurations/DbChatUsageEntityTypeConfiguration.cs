@@ -16,6 +16,5 @@ public class DbChatUsageEntityTypeConfiguration : IEntityTypeConfiguration<DbCha
             x.ChatId,
             x.UserId
         });
-        builder.HasIndex(x => x.Date);
     }
 }

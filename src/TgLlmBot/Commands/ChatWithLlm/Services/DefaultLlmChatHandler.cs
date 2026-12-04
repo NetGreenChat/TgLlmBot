@@ -121,8 +121,8 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             Log.ProcessingLlmRequest(_logger, command.Message.From?.Username, command.Message.From?.Id);
             if (command.Message.From?.Id is not null)
             {
-                var isAllowed = await _limits.IsLLmInteractionAllowedAsync(command.Message.Chat.Id, command.Message.From.Id, cancellationToken);
-                if (!isAllowed)
+                var reservation = await _limits.TryConsumeAsync(command.Message.Chat.Id, command.Message.From.Id, cancellationToken);
+                if (reservation is null)
                 {
                     typing.Stop();
                     var response = await _bot.SendPhoto(
@@ -142,8 +142,6 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                     await _storage.StoreMessageAsync(response, command.Self, cancellationToken);
                     return;
                 }
-
-                await _limits.IncrementUsageAsync(command.Message.Chat.Id, command.Message.From.Id, cancellationToken);
             }
 
             var contextMessages = await _storage.SelectContextMessagesAsync(command.Message, cancellationToken);

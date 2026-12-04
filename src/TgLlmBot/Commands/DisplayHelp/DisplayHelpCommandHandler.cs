@@ -62,7 +62,6 @@ public class DisplayHelpCommandHandler : AbstractCommandHandler<DisplayHelpComma
         builder.AppendLine("* `!model` - отображает текущую используемую LLM и endpoint к которому идут обращения");
         builder.AppendLine("* `!repo` - ссылка на GitHub репозиторий с исходным кодом бота");
         builder.AppendLine("* `!usage` - статистика использования API ключа");
-        builder.AppendLine("* `!rating` - измеряет уровень кринжа и показывает рейтинг щитпостеров");
         builder.AppendLine("* `!chat_role` - модифицирует системный промпт по-умолчанию (для всего чата) произвольным образом (например: `!chat_role общайся на древнерусском`)");
         builder.AppendLine("* `!chat_role_reset` - сбрасывает системный промпт по-умолчанию (для всего чата) на стандартный");
         builder.AppendLine("* `!chat_role_show` - показывает текущий системный промпт по-умолчанию (для всего чата)");

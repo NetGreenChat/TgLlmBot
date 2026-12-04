@@ -10,7 +10,6 @@ using TgLlmBot.Commands.ChatWithLlm;
 using TgLlmBot.Commands.DisplayHelp;
 using TgLlmBot.Commands.Model;
 using TgLlmBot.Commands.Ping;
-using TgLlmBot.Commands.Rating;
 using TgLlmBot.Commands.Repo;
 using TgLlmBot.Commands.ResetChatSystemPrompt;
 using TgLlmBot.Commands.ResetPersonalSystemPrompt;
@@ -25,7 +24,6 @@ using TgLlmBot.Commands.Usage;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Media;
 using TgLlmBot.Services.Telegram.SelfInformation;
-using RatingCommandHandler = TgLlmBot.Commands.Rating.RatingCommandHandler;
 
 namespace TgLlmBot.CommandDispatcher;
 
@@ -50,7 +48,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
     private readonly ModelCommandHandler _model;
     private readonly DefaultTelegramCommandDispatcherOptions _options;
     private readonly PingCommandHandler _ping;
-    private readonly RatingCommandHandler _rating;
     private readonly RepoCommandHandler _repo;
     private readonly ResetChatSystemPromptCommandHandler _resetChatSystemPrompt;
     private readonly ResetPersonalSystemPromptCommandHandler _resetPersonalSystemPrompt;
@@ -74,7 +71,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         RepoCommandHandler repo,
         ModelCommandHandler model,
         UsageCommandHandler usage,
-        RatingCommandHandler rating,
         SetChatSystemPromptCommandHandler setChatSystemPrompt,
         ResetChatSystemPromptCommandHandler resetChatSystemPrompt,
         SetPersonalSystemPromptCommandHandler setPersonalSystemPrompt,
@@ -97,7 +93,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         ArgumentNullException.ThrowIfNull(repo);
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(usage);
-        ArgumentNullException.ThrowIfNull(rating);
         ArgumentNullException.ThrowIfNull(setChatSystemPrompt);
         ArgumentNullException.ThrowIfNull(resetChatSystemPrompt);
         ArgumentNullException.ThrowIfNull(setPersonalSystemPrompt);
@@ -119,7 +114,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
         _repo = repo;
         _model = model;
         _usage = usage;
-        _rating = rating;
         _setChatSystemPrompt = setChatSystemPrompt;
         _resetChatSystemPrompt = resetChatSystemPrompt;
         _setPersonalSystemPrompt = setPersonalSystemPrompt;
@@ -210,12 +204,6 @@ public partial class DefaultTelegramCommandDispatcher : ITelegramCommandDispatch
                 {
                     var command = new UsageCommand(message, type);
                     await _usage.HandleAsync(command, cancellationToken);
-                    return;
-                }
-            case "!rating":
-                {
-                    var command = new RatingCommand(message, type, self);
-                    await _rating.HandleAsync(command, cancellationToken);
                     return;
                 }
             case "!chat_role_reset":

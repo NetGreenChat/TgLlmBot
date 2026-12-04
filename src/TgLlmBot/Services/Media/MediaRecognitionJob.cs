@@ -23,6 +23,12 @@ public sealed class MediaRecognitionJob
     public int MessageId => StoredMessage.MessageId;
 
     /// <summary>
+    ///     Идентификатор строки истории. Только по нему можно найти эфемерное сообщение:
+    ///     у всех них <see cref="MessageId" /> равен 0.
+    /// </summary>
+    public Guid StoredMessageId => StoredMessage.Id;
+
+    /// <summary>
     ///     Сохранённая строка истории с коллекцией вложений - источник вложений для описания.
     /// </summary>
     public DbChatMessage StoredMessage { get; }

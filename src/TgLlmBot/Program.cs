@@ -26,7 +26,6 @@ using TgLlmBot.Commands.ChatWithLlm.Services;
 using TgLlmBot.Commands.DisplayHelp;
 using TgLlmBot.Commands.Model;
 using TgLlmBot.Commands.Ping;
-using TgLlmBot.Commands.Rating;
 using TgLlmBot.Commands.Repo;
 using TgLlmBot.Commands.ResetChatSystemPrompt;
 using TgLlmBot.Commands.ResetPersonalSystemPrompt;
@@ -210,8 +209,6 @@ public partial class Program
         builder.Services.AddSingleton<PingCommandHandler>();
         builder.Services.AddSingleton<RepoCommandHandler>();
         builder.Services.AddSingleton<UsageCommandHandler>();
-        builder.Services.AddSingleton(new RatingCommandHandlerOptions(config.Telegram.BotName));
-        builder.Services.AddSingleton<RatingCommandHandler>();
         builder.Services.AddSingleton<ResetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<SetChatSystemPromptCommandHandler>();
         builder.Services.AddSingleton<ResetPersonalSystemPromptCommandHandler>();
