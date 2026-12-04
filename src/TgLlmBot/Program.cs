@@ -175,7 +175,12 @@ public partial class Program
             if (github is not null)
             {
                 var githubTools = await github.ListToolsAsync();
-                toolsProvider.AddTools(githubTools);
+                // PAT у бота общий и только на чтение: пишущие инструменты всё равно бы падали,
+                // а их описания съедали бы контекст каждого запроса
+                var readOnlyTools = McpToolFilters.SelectReadOnly(githubTools);
+                var mcpLogger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger<Program>();
+                LogGithubToolsFiltered(mcpLogger, readOnlyTools.Length, githubTools.Count);
+                toolsProvider.AddTools(readOnlyTools);
             }
 
             var exa = asyncScope.ServiceProvider.GetKeyedService<McpClient>(McpClientName.Exa);
@@ -186,6 +191,9 @@ public partial class Program
             }
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "GitHub MCP: {ReadOnlyCount} of {TotalCount} tools are read-only and available to the LLM")]
+    private static partial void LogGithubToolsFiltered(ILogger logger, int readOnlyCount, int totalCount);
 
     private static HostApplicationBuilder CreateHostApplicationBuilder(
         string[] args,
