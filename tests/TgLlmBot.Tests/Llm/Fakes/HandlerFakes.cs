@@ -136,7 +136,7 @@ internal sealed class FakeTyping : ITypingStatusService
 
     public int Stopped { get; private set; }
 
-    public TypingScope StartTyping(long chatId)
+    public TypingScope StartTyping(long chatId, int? messageThreadId = null)
     {
         Started++;
         // Конструктор области внутренний: в тестах её создаём через reflection

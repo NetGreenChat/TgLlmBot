@@ -146,7 +146,8 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         ArgumentNullException.ThrowIfNull(command);
         var message = command.Message;
         var chatId = message.Chat.Id;
-        var typing = _typingStatusService.StartTyping(chatId);
+        // Для темы форума «печатает» показывается в самой теме; в обычном чате thread не передаётся
+        var typing = _typingStatusService.StartTyping(message);
         var progress = new LlmDeliveryProgress();
         LlmUsageReservation? reservation = null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
