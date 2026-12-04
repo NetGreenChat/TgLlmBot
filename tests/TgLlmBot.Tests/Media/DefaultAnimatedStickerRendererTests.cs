@@ -51,6 +51,29 @@ public class DefaultAnimatedStickerRendererTests
         Assert.Equal(16u, BinaryPrimitives.ReadUInt32LittleEndian(avi.AsSpan(strh + 32)));
     }
 
+    [Fact]
+    public async Task RenderAsync_RendersDeepestNestingTheValidatorAllows()
+    {
+        // Всё, что пропускает проверка, Skottie обязан переварить без проблем со стеком
+        var renderer = CreateRenderer(TimeSpan.FromSeconds(30));
+
+        var result = await renderer.RenderAsync(LottieSamples.Gzip(LottieSamples.NestedGroups(27)), TestContext.Current.CancellationToken);
+
+        Assert.False(result.IsFailed);
+        Assert.Equal(16, result.Value.Frames.Length);
+    }
+
+    [Fact]
+    public async Task RenderAsync_RendersStickerWithPrecompositionsAndMasks()
+    {
+        var renderer = CreateRenderer(TimeSpan.FromSeconds(30));
+
+        var result = await renderer.RenderAsync(LottieSamples.Gzip(LottieSamples.RealisticSticker(6)), TestContext.Current.CancellationToken);
+
+        Assert.False(result.IsFailed);
+        Assert.Equal(16, result.Value.Frames.Length);
+    }
+
     [Theory]
     [InlineData(30_000)]
     [InlineData(1000)]
