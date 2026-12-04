@@ -713,6 +713,23 @@ public class TelegramMarkdownConverterTests
         Assert.Equal(150, parts.Sum(static part => part.Entities.Count(static entity => entity.Type == TelegramParsedEntityType.Italic)));
     }
 
+    // ---- Ссылка в таблице не теряет адрес ----
+
+    [Theory]
+    [InlineData("| Файл |\n|---|\n| [README.md](https://example.com/README.md) |", "Файл\nREADME.md (https://example.com/README.md)")]
+    [InlineData("| Файл |\n|---|\n| [`src/x.cs`](https://example.com/x) |", "Файл\nsrc/x.cs (https://example.com/x)")]
+    [InlineData("| a |\n|---|\n| [https://x.y](https://x.y) |", "a\nhttps://x.y")]
+    [InlineData("| a |\n|---|\n| [](https://x.y/empty) |", "a\nhttps://x.y/empty")]
+    [InlineData("| a |\n|---|\n| ![logo](https://x.y/l.png) |", "a\nlogo (https://x.y/l.png)")]
+    [InlineData("| a |\n|---|\n| [docs][d] |\n\n[d]: https://x.y/docs", "a\ndocs (https://x.y/docs)")]
+    public void Table_LinkKeepsAddressAsText(string markdown, string expected)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        Assert.Equal(expected, result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Pre, expected);
+    }
+
     // ---- Неизвестное выделение показывается как написано ----
 
     [Fact]

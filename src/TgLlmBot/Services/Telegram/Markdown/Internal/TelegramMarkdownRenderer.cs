@@ -954,17 +954,36 @@ internal sealed class TelegramMarkdownRenderer
                 output.Append(delimiter);
                 break;
             case LinkInline link:
-                var before = output.Length;
-                AppendPlainChildren(output, link);
-                if (output.Length == before && !string.IsNullOrWhiteSpace(link.Url))
-                {
-                    output.Append(link.Url);
-                }
-
+                AppendPlainLink(output, link);
                 break;
             case ContainerInline container:
                 AppendPlainChildren(output, container);
                 break;
+        }
+    }
+
+    /// <summary>
+    ///     Ссылка или картинка в таблице: в блоке кода ссылка не нажимается, поэтому адрес пишется после текста
+    ///     в скобках - <c>текст (https://...)</c>. Если текст и есть адрес или текста нет, адрес пишется один раз.
+    /// </summary>
+    private static void AppendPlainLink(StringBuilder output, LinkInline link)
+    {
+        var textStart = output.Length;
+        AppendPlainChildren(output, link);
+        var url = (link.GetDynamicUrl?.Invoke() ?? link.Url)?.Trim();
+        if (string.IsNullOrEmpty(url))
+        {
+            return;
+        }
+
+        var text = output.ToString(textStart, output.Length - textStart).Trim();
+        if (text.Length == 0)
+        {
+            output.Append(url);
+        }
+        else if (!string.Equals(text, url, StringComparison.Ordinal))
+        {
+            output.Append(" (").Append(url).Append(')');
         }
     }
 
