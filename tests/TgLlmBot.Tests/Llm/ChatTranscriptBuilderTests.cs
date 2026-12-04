@@ -168,6 +168,23 @@ public class ChatTranscriptBuilderTests
     }
 
     [Fact]
+    public void BuildConversation_DoesNotReferToEphemeralMessageById()
+    {
+        DbChatMessage[] history =
+        [
+            User(10, Ivan, "Иван", "Альфа, привет", 0),
+            Ephemeral("❌ Превышен лимит сообщений", 0, Ivan, replyTo: 10),
+            // Реплай на эфемерное сообщение: Telegram отдаёт id цели 0
+            User(11, Ivan, "Иван", "Ну и ладно", 1, replyTo: 0)
+        ];
+
+        var text = Assert.Single(Build(history)).Text;
+
+        Assert.DoesNotContain("#0", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("оно не сохранилось", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BuildTranscript_ShowsEphemeralMessageAsServiceNote()
     {
         DbChatMessage[] history =

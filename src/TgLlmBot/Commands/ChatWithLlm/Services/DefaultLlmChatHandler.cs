@@ -333,7 +333,8 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var contextMessages = await _storage.SelectContextMessagesAsync(message, cancellationToken);
         var customPrompt = await ResolveCustomPromptAsync(command, cancellationToken);
         var own = await CollectAttachmentsAsync(chatId, message, true, cancellationToken);
-        var reply = message.ReplyToMessage is null
+        // На эфемерное сообщение (id 0) по id не сослаться - его вложения не ищем
+        var reply = message.ReplyToMessage is null or { MessageId: 0 }
             ? MessageAttachments.Empty
             : await CollectAttachmentsAsync(chatId, message.ReplyToMessage, false, cancellationToken);
 
@@ -695,6 +696,12 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var quote = ChatTranscriptFormat.Quote(message.Quote?.Text);
         if (message.ReplyToMessage is { } replied)
         {
+            if (replied.MessageId == 0)
+            {
+                // Реплай на эфемерное сообщение: у всех таких сообщений id 0, сослаться на него нечем
+                return AppendOwnPart(builder, command, own, embedded, rejected);
+            }
+
             builder.AppendLine().Append(BuildReplyLine(command, replied, reply, request.Authors, quote));
             if (reply.Attachments.Count > 0)
             {
@@ -715,6 +722,19 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             builder.AppendLine().Append(ChatTranscriptFormat.FormatExternalReplyLine(quote));
         }
 
+        return AppendOwnPart(builder, command, own, embedded, rejected);
+    }
+
+    /// <summary>
+    ///     Конец блока текущего сообщения: строки его собственных вложений и текст вопроса.
+    /// </summary>
+    private string AppendOwnPart(
+        StringBuilder builder,
+        ChatWithLlmCommand command,
+        MessageAttachments own,
+        IReadOnlyList<EmbeddedMedia> embedded,
+        IReadOnlyList<EmbeddedMedia> rejected)
+    {
         foreach (var attachment in own.Attachments)
         {
             builder.AppendLine().Append(DescribeAttachment(attachment, own.Attachments.Count, embedded, rejected));

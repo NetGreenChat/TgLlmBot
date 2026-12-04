@@ -190,6 +190,12 @@ public static class ChatTranscriptBuilder
             return isQuote ? ChatTranscriptFormat.FormatExternalReplyLine(quote) : null;
         }
 
+        if (targetMessageId == 0)
+        {
+            // Реплай на эфемерное сообщение: id у всех таких сообщений 0, сослаться на него нечем
+            return null;
+        }
+
         var target = lookup.Find(targetMessageId);
         if (target is null)
         {
