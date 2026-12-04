@@ -39,7 +39,8 @@ namespace TgLlmBot.Commands.ChatWithLlm.Services;
 ///     <para>
 ///         Всё время обработки ограничено: подготовка и запрос к модели вместе с вызовами
 ///         инструментов - одним дедлайном, доставка ответа - другим. Зависший сервер модели или
-///         инструмент не держит чат дольше этого.
+///         инструмент не держит чат дольше этого. Не уложились в дедлайн или в таймаут одного
+///         HTTP-запроса к модели - пользователь получает ответ о таймауте, а не текст исключения.
 ///     </para>
 /// </remarks>
 public partial class DefaultLlmChatHandler : ILlmChatHandler
@@ -184,9 +185,17 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
             throw new OperationCanceledException("The LLM request was aborted because the application is stopping.", ex, cancellationToken);
         }
-        catch (Exception ex) when (deadline.IsCancellationRequested)
+        catch (Exception ex) when (deadline.IsCancellationRequested || IsRequestTimeout(ex))
         {
-            Log.RequestTimedOut(_logger, ex, chatId);
+            if (deadline.IsCancellationRequested)
+            {
+                Log.RequestTimedOut(_logger, ex, chatId);
+            }
+            else
+            {
+                Log.LlmHttpRequestTimedOut(_logger, ex, chatId);
+            }
+
             if (!progress.Delivered)
             {
                 typing.Stop();
@@ -210,6 +219,26 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                 await RefundAsync(reservation);
             }
         }
+    }
+
+    /// <summary>
+    ///     Отмена, которой не просили ни остановка приложения, ни дедлайн обработчика: так клиент
+    ///     модели сообщает, что один HTTP-запрос к ней не уложился в свой таймаут
+    ///     (<c>NetworkTimeout</c> клиента или <see cref="System.Net.Http.HttpClient.Timeout" />).
+    /// </summary>
+    /// <remarks>
+    ///     Если таймауту предшествовала неудачная попытка (сервер модели перезапускался), политика
+    ///     повторов отдаёт обе ошибки вместе - в <see cref="AggregateException" />. Таймаут не
+    ///     повторяется, поэтому в такой связке он всегда последний.
+    /// </remarks>
+    private static bool IsRequestTimeout(Exception exception)
+    {
+        return exception switch
+        {
+            OperationCanceledException or TimeoutException => true,
+            AggregateException aggregate => aggregate.Flatten().InnerExceptions.Any(static x => x is OperationCanceledException or TimeoutException),
+            _ => false
+        };
     }
 
     /// <summary>
@@ -1129,6 +1158,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM request in chat {ChatId} did not complete in time")]
         public static partial void RequestTimedOut(ILogger logger, Exception exception, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "HTTP request to the LLM in chat {ChatId} timed out")]
+        public static partial void LlmHttpRequestTimedOut(ILogger logger, Exception exception, long chatId);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "LLM request in chat {ChatId} was aborted by application shutdown")]
         public static partial void RequestAbortedByShutdown(ILogger logger, long chatId);

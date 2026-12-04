@@ -202,6 +202,46 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task HttpRequestTimeout_AnswersWithTimeoutMessage()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("never"), TimeSpan.FromMilliseconds(300));
+        setup.Llm.Hang = true;
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        // Таймаут одного HTTP-запроса - тоже таймаут: понятный ответ, а не текст исключения клиента
+        var sent = Assert.Single(setup.Telegram.Sent);
+        Assert.StartsWith("⏱ Не дождался ответа от модели", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("timeout", sent.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(10, sent.ReplyToMessageId);
+        Assert.Equal(1, setup.Limits.Refunded);
+    }
+
+    [Fact]
+    public async Task HttpRequestTimeoutAfterFailedAttempt_AnswersWithTimeoutMessage()
+    {
+        // Первая попытка - ошибка соединения, повтор - таймаут: политика повторов отдаёт обе
+        // ошибки вместе, в AggregateException
+        using var setup = new Setup(
+            static (index, _) => index == 0
+                ? throw new HttpRequestException("Connection refused (192.168.1.20:8000)")
+                : FakeLlmServer.TextResponse("never"),
+            TimeSpan.FromMilliseconds(300),
+            new LlmRetryPolicy(1, TimeSpan.FromMilliseconds(10), null));
+        setup.Llm.HangOn = static index => index == 1;
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        var sent = Assert.Single(setup.Telegram.Sent);
+        Assert.StartsWith("⏱ Не дождался ответа от модели", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("192.168.1.20", sent.Text, StringComparison.Ordinal);
+        Assert.Equal(1, setup.Limits.Refunded);
+    }
+
+    [Fact]
     public async Task Shutdown_ThrowsImmediatelyWithoutFallbacksAndRefunds()
     {
         using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("never"));
