@@ -438,7 +438,12 @@ internal sealed class TelegramMarkdownRenderer
         }
 
         var handle = _builder.Open(type.Value);
-        RenderInlines(emphasis);
+        // Цикл здесь, а не через RenderInlines: на каждый уровень вложенности выделений - на один кадр стека меньше
+        for (var child = emphasis.FirstChild; child is not null; child = child.NextSibling)
+        {
+            RenderInline(child);
+        }
+
         _builder.Close(handle);
     }
 

@@ -34,11 +34,7 @@ public class DefaultTelegramMarkdownConverter : ITelegramMarkdownConverter
         .UseAutoLinks()
         .Build();
 
-    /// <summary>
-    ///     Конвертирует Markdown в набор сообщений MarkdownV2. Каждое сообщение - самостоятельный корректный MarkdownV2
-    ///     не длиннее <paramref name="partLengthLimit" /> символов UTF-16 (и не длиннее 4096 - лимита Telegram), без пустых сообщений.
-    ///     Пустой результат возможен, если в исходном тексте нет ничего видимого.
-    /// </summary>
+    /// <inheritdoc />
     public string[] ConvertToPartedTelegramMarkdown(string normalMarkdown, int partLengthLimit)
     {
         ArgumentNullException.ThrowIfNull(normalMarkdown);
@@ -47,9 +43,7 @@ public class DefaultTelegramMarkdownConverter : ITelegramMarkdownConverter
         return FormattedTextSplitter.Split(text, Math.Min(partLengthLimit, TelegramMessageLengthLimit));
     }
 
-    /// <summary>
-    ///     Конвертирует Markdown в одно сообщение MarkdownV2 без ограничения длины.
-    /// </summary>
+    /// <inheritdoc />
     public string ConvertToSolidTelegramMarkdown(string normalMarkdown)
     {
         ArgumentNullException.ThrowIfNull(normalMarkdown);
