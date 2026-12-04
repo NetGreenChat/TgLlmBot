@@ -344,10 +344,23 @@ public static partial class ChatTranscriptFormat
     ///     Вместо движущегося вложения приложено только его статическое превью: по одному кадру
     ///     о движении не судят, и модель должна это знать.
     /// </param>
-    public static string FormatEmbeddedMediaLine(DbChatMessageMedia media, int index, int count, int partNumber, bool isStaticPreview)
+    /// <param name="renderingNote">
+    ///     Оговорка о том, как вложение подготовлено к показу, - например, что прозрачный фон
+    ///     отрисованного стикера заменён серым. Без неё модель описывает подложку как часть рисунка.
+    /// </param>
+    public static string FormatEmbeddedMediaLine(
+        DbChatMessageMedia media,
+        int index,
+        int count,
+        int partNumber,
+        bool isStaticPreview,
+        string? renderingNote = null)
     {
         ArgumentNullException.ThrowIfNull(media);
-        return $"[{DescribeEmbeddedMediaInline(media, index, count, partNumber, isStaticPreview)}]";
+        var line = DescribeEmbeddedMediaInline(media, index, count, partNumber, isStaticPreview);
+        return string.IsNullOrWhiteSpace(renderingNote)
+            ? $"[{line}]"
+            : $"[{line}. {CleanInline(renderingNote)}]";
     }
 
     /// <summary>

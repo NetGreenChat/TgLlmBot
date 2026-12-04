@@ -908,7 +908,13 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         {
             if (ReferenceEquals(embedded[i].Attachment, attachment))
             {
-                return ChatTranscriptFormat.FormatEmbeddedMediaLine(media, attachment.Order, count, i + 1, IsStaticPreview(embedded[i]));
+                return ChatTranscriptFormat.FormatEmbeddedMediaLine(
+                    media,
+                    attachment.Order,
+                    count,
+                    i + 1,
+                    IsStaticPreview(embedded[i]),
+                    RenderingNote(embedded[i]));
             }
         }
 
@@ -924,6 +930,15 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     private static bool IsStaticPreview(EmbeddedMedia embedded)
     {
         return embedded.Media.IsThumbnailFallback && embedded.Attachment.Media.IsAnimated;
+    }
+
+    /// <summary>
+    ///     Оговорка для анимированного стикера, кадры которого отрисованы у себя: прозрачный фон
+    ///     заменён серым, и без пометки модель описывает его как часть рисунка.
+    /// </summary>
+    private static string? RenderingNote(EmbeddedMedia embedded)
+    {
+        return embedded.Media.Animation is null ? null : PreparedMedia.RenderedAnimationBackgroundNote;
     }
 
     /// <summary>
