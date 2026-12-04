@@ -5,7 +5,8 @@ using System.Globalization;
 namespace TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
 
 /// <summary>
-///     Режет <see cref="FormattedText" /> на сообщения MarkdownV2, каждое не длиннее заданного лимита.
+///     Режет <see cref="FormattedText" /> на сообщения MarkdownV2, каждое не длиннее заданного лимита и не больше чем
+///     с <see cref="MaxEntityCount" /> сущностями.
 /// </summary>
 /// <remarks>
 ///     Резать стараемся по самой крупной подходящей границе: между блоками, затем между пунктами списка и абзацами
@@ -16,6 +17,8 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
 ///     цитата - с <c>&gt;</c>). Длина считается по готовому тексту MarkdownV2, так что лимит соблюдается точно,
 ///     а видимый текст после разбора Telegram всегда не длиннее него. Разрез никогда не попадает внутрь
 ///     экранирования <c>\x</c>, суррогатной пары или графемы: режем только видимый текст и только между графемами.
+///     Сообщение, в котором сущностей больше, чем Telegram сохраняет, считается не поместившимся так же, как слишком
+///     длинное, - и режется раньше.
 /// </remarks>
 internal static class FormattedTextSplitter
 {
@@ -36,6 +39,12 @@ internal static class FormattedTextSplitter
     public const int MinimumLimit = 2;
 
     /// <summary>
+    ///     Больше сущностей в одном сообщении Telegram не сохраняет (MAX_USER_ENTITY_COUNT в tdlib): лишние молча
+    ///     отбрасываются, и конец сообщения остался бы без форматирования и без ссылок.
+    /// </summary>
+    public const int MaxEntityCount = 100;
+
+    /// <summary>
     ///     Режет сообщение на части в MarkdownV2 длиной не больше <paramref name="limit" /> символов UTF-16 каждая.
     ///     Части без видимого текста не создаются.
     /// </summary>
@@ -54,7 +63,7 @@ internal static class FormattedTextSplitter
             }
 
             var end = text.TrimEnd(start, text.Length);
-            var whole = MarkdownV2Serializer.Serialize(text, start, end, limit);
+            var whole = Serialize(text, start, end, limit);
             if (whole is not null)
             {
                 if (text.HasVisibleText(start, end))
@@ -76,14 +85,14 @@ internal static class FormattedTextSplitter
 
             var cut = ChooseCut(text, start, furthest, limit);
             var partEnd = text.TrimEnd(start, cut);
-            var part = MarkdownV2Serializer.Serialize(text, start, partEnd, limit);
+            var part = Serialize(text, start, partEnd, limit);
             if (part is null)
             {
                 // Длина почти монотонна по позиции разреза, но не строго (разделитель "**" между маркерами),
                 // а furthest уже проверен
                 cut = furthest;
                 partEnd = text.TrimEnd(start, cut);
-                part = MarkdownV2Serializer.Serialize(text, start, partEnd, limit) ?? string.Empty;
+                part = Serialize(text, start, partEnd, limit) ?? string.Empty;
             }
 
             if (part.Length > 0 && text.HasVisibleText(start, partEnd))
@@ -97,9 +106,14 @@ internal static class FormattedTextSplitter
         return parts.ToArray();
     }
 
+    private static string? Serialize(FormattedText text, int start, int end, int limit)
+    {
+        return MarkdownV2Serializer.Serialize(text, start, end, limit, MaxEntityCount);
+    }
+
     private static bool Fits(FormattedText text, int start, int end, int limit)
     {
-        return MarkdownV2Serializer.Serialize(text, start, text.TrimEnd(start, end), limit) is not null;
+        return Serialize(text, start, text.TrimEnd(start, end), limit) is not null;
     }
 
     /// <summary>
@@ -177,9 +191,11 @@ internal static class FormattedTextSplitter
             }
 
             // Кусок длиннее сообщения - его всё равно придётся дробить. Если текущее сообщение уже заполнено
-            // хотя бы наполовину, начинаем кусок со следующего, иначе дозаполняем текущее его началом
-            var filled = MarkdownV2Serializer.Serialize(text, start, text.TrimEnd(start, cut), limit);
-            if (filled is not null && filled.Length * 2 >= limit)
+            // хотя бы наполовину (по длине или по числу сущностей), начинаем кусок со следующего, иначе дозаполняем
+            // текущее его началом
+            var filledEnd = text.TrimEnd(start, cut);
+            var filled = Serialize(text, start, filledEnd, limit);
+            if (filled is not null && (filled.Length * 2 >= limit || MarkdownV2Serializer.Serialize(text, start, filledEnd, limit, MaxEntityCount / 2) is null))
             {
                 return cut;
             }

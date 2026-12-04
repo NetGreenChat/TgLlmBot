@@ -70,21 +70,13 @@ internal static class HtmlTagParser
         }
 
         var nameStart = position;
-        while (position < html.Length && (char.IsAsciiLetterOrDigit(html[position]) || html[position] == '-'))
-        {
-            position++;
-        }
-
-        if (position == nameStart || !char.IsAsciiLetter(html[nameStart]))
+        var nameLength = GetNameLength(html.AsSpan(nameStart));
+        if (nameLength == 0)
         {
             return false;
         }
 
-        if (position < html.Length && !char.IsWhiteSpace(html[position]) && html[position] is not ('>' or '/'))
-        {
-            return false;
-        }
-
+        position += nameLength;
         var tagEnd = FindTagEnd(html, position);
         if (tagEnd < 0)
         {
@@ -97,6 +89,48 @@ internal static class HtmlTagParser
         tag = new(name, isClosing, isSelfClosing, attributes);
         end = tagEnd + 1;
         return true;
+    }
+
+    /// <summary>
+    ///     Имя открывающего или закрывающего тега, которым начинается <paramref name="text" />, в нижнем регистре,
+    ///     или <see langword="null" />, если там не тег (комментарий, объявление или просто символ <c>&lt;</c>).
+    ///     Где тег заканчивается, не проверяется.
+    /// </summary>
+    public static string? ReadTagName(ReadOnlySpan<char> text)
+    {
+        if (text.Length < 2 || text[0] != '<')
+        {
+            return null;
+        }
+
+        var nameStart = text[1] == '/' ? 2 : 1;
+        var nameLength = GetNameLength(text[nameStart..]);
+        return nameLength == 0 ? null : text.Slice(nameStart, nameLength).ToString().ToLowerInvariant();
+    }
+
+    /// <summary>
+    ///     Длина имени тега в начале <paramref name="text" /> (буква, дальше буквы, цифры и дефисы) или 0, если имени нет
+    ///     или сразу за ним стоит что-то кроме пробельного символа, <c>&gt;</c> и <c>/</c>.
+    /// </summary>
+    private static int GetNameLength(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty || !char.IsAsciiLetter(text[0]))
+        {
+            return 0;
+        }
+
+        var length = 1;
+        while (length < text.Length && (char.IsAsciiLetterOrDigit(text[length]) || text[length] == '-'))
+        {
+            length++;
+        }
+
+        if (length < text.Length && !char.IsWhiteSpace(text[length]) && text[length] is not ('>' or '/'))
+        {
+            return 0;
+        }
+
+        return length;
     }
 
     /// <summary>

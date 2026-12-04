@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Net;
@@ -22,11 +21,14 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal;
 ///     Как отображается то, чего в Telegram нет:
 ///     <list type="bullet">
 ///         <item>заголовок - жирным абзацем;</item>
-///         <item>список - строками с маркером (<c>•</c>, номер, <c>- [x]</c> для чек-листа), вложенный - с отступом;</item>
+///         <item>список - строками с маркером (<c>•</c>, номер из исходника, <c>- [x]</c> для чек-листа), вложенный - с отступом;</item>
 ///         <item>таблица - блоком кода, ячейки через <c>|</c>;</item>
 ///         <item>горизонтальная линия - <c>---</c>;</item>
 ///         <item>картинка - ссылкой с альтернативным текстом;</item>
-///         <item>HTML - теги форматирования превращаются в сущности, остальные теги отбрасываются, текст остаётся.</item>
+///         <item>
+///             HTML - теги форматирования превращаются в сущности, остальные известные теги (<see cref="HtmlTagNames" />)
+///             отбрасываются, текст остаётся; незнакомый тег (<c>List&lt;int&gt;</c>, <c>&lt;Enter&gt;</c>) - это текст.
+///         </item>
 ///     </list>
 /// </remarks>
 internal sealed class TelegramMarkdownRenderer
@@ -36,22 +38,16 @@ internal sealed class TelegramMarkdownRenderer
     private const string ThematicBreakText = "---";
     private const int MaxBreakPriority = 999;
     private const int MaxLanguageLength = 32;
-
-    private static readonly FrozenSet<string> BlockLevelHtmlTags = new[]
-    {
-        "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
-        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "main", "nav", "ol", "p", "pre", "section", "summary", "table",
-        "tbody", "tfoot", "thead", "tr", "ul"
-    }.ToFrozenSet(StringComparer.Ordinal);
-
-    private static readonly FrozenSet<string> VoidHtmlTags = new[]
-    {
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"
-    }.ToFrozenSet(StringComparer.Ordinal);
+    private const string PreHtmlTag = "pre";
 
     private readonly FormattedTextBuilder _builder = new();
     private readonly List<(string Name, EntityHandle Handle)> _openHtmlTags = [];
     private bool _htmlSpacePending;
+
+    /// <summary>
+    ///     Сколько тегов <c>&lt;pre&gt;</c> среди <see cref="_openHtmlTags" />.
+    /// </summary>
+    private int _openHtmlPreCount;
 
     private TelegramMarkdownRenderer()
     {
@@ -164,10 +160,17 @@ internal sealed class TelegramMarkdownRenderer
         }
     }
 
+    /// <summary>
+    ///     Список. Номер пункта нумерованного списка - тот, что написан в исходнике (<c>1969.</c>, <c>1991.</c>,
+    ///     <c>2007.</c> или обратный отсчёт <c>5.</c>, <c>4.</c>, <c>3.</c> остаются как есть). Подряд перенумеровывается
+    ///     только «ленивый» список, где у всех пунктов один и тот же номер (<c>1.</c>, <c>1.</c>, <c>1.</c> - 1, 2, 3):
+    ///     так его показал бы любой рендерер Markdown.
+    /// </summary>
     private void RenderList(ListBlock list, int priority)
     {
         var itemPriority = NextPriority(priority);
-        var number = GetStartNumber(list);
+        var renumber = list.IsOrdered && HasLazyNumbering(list);
+        int? number = null;
         foreach (var block in list)
         {
             if (block is not ListItemBlock item)
@@ -175,11 +178,41 @@ internal sealed class TelegramMarkdownRenderer
                 continue;
             }
 
+            if (list.IsOrdered)
+            {
+                number = renumber && number is { } previous ? previous + 1 : item.Order;
+            }
+
             _builder.RequestNewLines(1);
             _builder.RequestBreak(itemPriority);
-            RenderListItem(item, list.IsOrdered ? number : null, itemPriority);
-            number++;
+            RenderListItem(item, number, itemPriority);
         }
+    }
+
+    /// <summary>
+    ///     Все пункты (а их больше одного) пронумерованы одним и тем же числом.
+    /// </summary>
+    private static bool HasLazyNumbering(ListBlock list)
+    {
+        int? first = null;
+        var count = 0;
+        foreach (var block in list)
+        {
+            if (block is not ListItemBlock item)
+            {
+                continue;
+            }
+
+            first ??= item.Order;
+            if (item.Order != first)
+            {
+                return false;
+            }
+
+            count++;
+        }
+
+        return count > 1;
     }
 
     /// <summary>
@@ -355,7 +388,20 @@ internal sealed class TelegramMarkdownRenderer
     {
         if (html.Lines.Count > 0)
         {
-            RenderHtml(html.Lines.ToString());
+            var raw = html.Lines.ToString();
+            var code = raw.AsSpan().Trim();
+            if (html.Type == HtmlBlockType.ScriptPreOrStyle && HtmlTagParser.ReadTagName(code) is { } name && HtmlTagNames.IsRawText(name))
+            {
+                // <script>, <style>, <textarea> вне блока кода: внутри код, а не HTML и не Markdown - показываем как написано
+                // (без отступа перед первым тегом: до трёх пробелов перед блоком Markdown разрешает и не считает текстом)
+                var handle = _builder.Open(TelegramEntityType.Pre);
+                _builder.Append(code);
+                _builder.Close(handle);
+            }
+            else
+            {
+                RenderHtml(raw);
+            }
         }
 
         CloseHtmlTags();
@@ -476,17 +522,38 @@ internal sealed class TelegramMarkdownRenderer
         _builder.Close(handle);
     }
 
+    /// <summary>
+    ///     HTML внутри абзаца: известный тег превращается в форматирование, незнакомый (<c>List&lt;int&gt;</c>,
+    ///     <c>&lt;Enter&gt;</c>) выводится как написан, комментарии и объявления не видны.
+    /// </summary>
     private void RenderHtmlInline(string html)
     {
-        if (HtmlTagParser.TryParse(html, 0, out var tag, out _) && tag is not null)
+        if (!HtmlTagParser.TryParse(html, 0, out var tag, out _))
+        {
+            // Markdig счёл это HTML, а разобрать не вышло (например, тег длиннее разумного): показываем как есть
+            _builder.Append(html);
+            return;
+        }
+
+        if (tag is null)
+        {
+            return;
+        }
+
+        if (HtmlTagNames.IsKnown(tag.Name))
         {
             ApplyHtmlTag(tag);
+        }
+        else
+        {
+            _builder.Append(html);
         }
     }
 
     /// <summary>
-    ///     Сырой HTML: теги превращаются в форматирование, текст - в текст (с раскодированными сущностями
-    ///     и схлопнутыми, как в браузере, пробелами). Регулярных выражений нет, разбор линейный.
+    ///     Сырой HTML: известные теги превращаются в форматирование, текст - в текст (с раскодированными сущностями
+    ///     и схлопнутыми, как в браузере, пробелами), незнакомый тег - тоже в текст. Регулярных выражений нет,
+    ///     разбор линейный.
     /// </summary>
     private void RenderHtml(string html)
     {
@@ -497,7 +564,7 @@ internal sealed class TelegramMarkdownRenderer
             var textEnd = tagStart < 0 ? html.Length : tagStart;
             if (textEnd > position)
             {
-                AppendHtmlText(html[position..textEnd]);
+                AppendHtmlText(html[position..textEnd], true);
             }
 
             if (tagStart < 0)
@@ -507,16 +574,21 @@ internal sealed class TelegramMarkdownRenderer
 
             if (HtmlTagParser.TryParse(html, tagStart, out var tag, out var tagEnd))
             {
-                if (tag is not null)
+                if (tag is not null && HtmlTagNames.IsKnown(tag.Name))
                 {
                     ApplyHtmlTag(tag);
+                }
+                else if (tag is not null)
+                {
+                    // Незнакомый тег - это текст: показываем как написан, без раскодирования сущностей в атрибутах
+                    AppendHtmlText(html[tagStart..tagEnd], false);
                 }
 
                 position = tagEnd;
             }
             else
             {
-                AppendHtmlText("<");
+                AppendHtmlText("<", false);
                 position = tagStart + 1;
             }
         }
@@ -526,11 +598,14 @@ internal sealed class TelegramMarkdownRenderer
     ///     Текст внутри HTML: пробельные символы схлопываются в один пробел, как в браузере. Пробел откладывается
     ///     до следующего видимого символа, чтобы не оставлять его перед переводом строки и в начале строки.
     /// </summary>
-    private void AppendHtmlText(string rawText)
+    /// <param name="rawText">Текст из HTML.</param>
+    /// <param name="decode">Раскодировать ли HTML-сущности (<c>&amp;amp;</c> и подобные).</param>
+    private void AppendHtmlText(string rawText, bool decode)
     {
-        var text = WebUtility.HtmlDecode(rawText);
-        if (_builder.IsInsidePre)
+        var text = decode ? WebUtility.HtmlDecode(rawText) : rawText;
+        if (_openHtmlPreCount > 0)
         {
+            // В <pre> пробелы и переводы строк значимы - даже если блока кода нет (внутри ссылки или спойлера)
             _builder.Append(text);
             return;
         }
@@ -567,7 +642,7 @@ internal sealed class TelegramMarkdownRenderer
     private void ApplyHtmlTag(HtmlTag tag)
     {
         var formatting = tag.IsClosing ? null : GetHtmlFormatting(tag);
-        var isBlockLevel = BlockLevelHtmlTags.Contains(tag.Name);
+        var isBlockLevel = HtmlTagNames.IsBlockLevel(tag.Name);
         if (isBlockLevel || tag.Name is "br" or "hr" or "li" or "td" or "th")
         {
             // Дальше перевод строки или разделитель ячеек - отложенный пробел не нужен
@@ -621,7 +696,7 @@ internal sealed class TelegramMarkdownRenderer
             return;
         }
 
-        if (tag.IsSelfClosing || VoidHtmlTags.Contains(tag.Name))
+        if (tag.IsSelfClosing || HtmlTagNames.IsVoid(tag.Name))
         {
             return;
         }
@@ -629,6 +704,10 @@ internal sealed class TelegramMarkdownRenderer
         // Теги без форматирования тоже запоминаются: иначе их закрывающий тег закрыл бы чужой открытый тег с тем же именем
         var handle = formatting is { } value ? _builder.Open(value.Type, value.Argument) : default;
         _openHtmlTags.Add((tag.Name, handle));
+        if (tag.Name == PreHtmlTag)
+        {
+            _openHtmlPreCount++;
+        }
     }
 
     private void RenderHtmlImage(HtmlTag tag)
@@ -654,6 +733,11 @@ internal sealed class TelegramMarkdownRenderer
             {
                 var handle = _openHtmlTags[i].Handle;
                 _openHtmlTags.RemoveAt(i);
+                if (name == PreHtmlTag)
+                {
+                    _openHtmlPreCount--;
+                }
+
                 _builder.Close(handle);
                 return;
             }
@@ -668,6 +752,7 @@ internal sealed class TelegramMarkdownRenderer
         }
 
         _openHtmlTags.Clear();
+        _openHtmlPreCount = 0;
         _htmlSpacePending = false;
     }
 
@@ -748,11 +833,6 @@ internal sealed class TelegramMarkdownRenderer
         }
 
         return true;
-    }
-
-    private static int GetStartNumber(ListBlock list)
-    {
-        return int.TryParse(list.OrderedStart, NumberStyles.None, CultureInfo.InvariantCulture, out var start) ? start : 1;
     }
 
     /// <summary>
@@ -871,11 +951,7 @@ internal sealed class TelegramMarkdownRenderer
                 output.Append(' ');
                 break;
             case HtmlInline html:
-                if (HtmlTagParser.TryParse(html.Tag, 0, out var tag, out _) && tag is { Name: "br" })
-                {
-                    output.Append(' ');
-                }
-
+                AppendPlainHtml(output, html.Tag);
                 break;
             case AutolinkInline autolink:
                 output.Append(autolink.Url);
@@ -891,17 +967,51 @@ internal sealed class TelegramMarkdownRenderer
                 output.Append(delimiter);
                 break;
             case LinkInline link:
-                var before = output.Length;
-                AppendPlainChildren(output, link);
-                if (output.Length == before && !string.IsNullOrWhiteSpace(link.Url))
-                {
-                    output.Append(link.Url);
-                }
-
+                AppendPlainLink(output, link);
                 break;
             case ContainerInline container:
                 AppendPlainChildren(output, container);
                 break;
+        }
+    }
+
+    /// <summary>
+    ///     Ссылка или картинка в таблице: в блоке кода ссылка не нажимается, поэтому адрес пишется после текста
+    ///     в скобках - <c>текст (https://...)</c>. Если текст и есть адрес или текста нет, адрес пишется один раз.
+    /// </summary>
+    private static void AppendPlainLink(StringBuilder output, LinkInline link)
+    {
+        var textStart = output.Length;
+        AppendPlainChildren(output, link);
+        var url = (link.GetDynamicUrl?.Invoke() ?? link.Url)?.Trim();
+        if (string.IsNullOrEmpty(url))
+        {
+            return;
+        }
+
+        var text = output.ToString(textStart, output.Length - textStart).Trim();
+        if (text.Length == 0)
+        {
+            output.Append(url);
+        }
+        else if (!string.Equals(text, url, StringComparison.Ordinal))
+        {
+            output.Append(" (").Append(url).Append(')');
+        }
+    }
+
+    /// <summary>
+    ///     HTML в таблице: <c>&lt;br&gt;</c> - пробел, остальные известные теги и комментарии не видны, незнакомый тег - текст.
+    /// </summary>
+    private static void AppendPlainHtml(StringBuilder output, string html)
+    {
+        if (!HtmlTagParser.TryParse(html, 0, out var tag, out _) || (tag is not null && !HtmlTagNames.IsKnown(tag.Name)))
+        {
+            output.Append(html);
+        }
+        else if (tag is { Name: "br" })
+        {
+            output.Append(' ');
         }
     }
 }

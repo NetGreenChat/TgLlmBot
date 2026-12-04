@@ -401,9 +401,32 @@ public class TelegramMarkdownConverterTests
     [InlineData("- a\n  - b\n    - c\n- d", "• a\n  • b\n    • c\n• d")]
     [InlineData("- top\n  - nested first para\n\n    nested second para\n- end", "• top\n  • nested first para\n    nested second para\n• end")]
     [InlineData("- top\n  - nested\n\n    ### Heading\n- end", "• top\n  • nested\n    Heading\n• end")]
-    [InlineData("1. one\n1. two\n1. three", "1. one\n2. two\n3. three")]
-    [InlineData("5. five\n6. six", "5. five\n6. six")]
     public void ListBlocks_AreSeparatedAndIndented(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    // ---- Номера пунктов: как в исходнике ----
+
+    [Theory]
+    [InlineData("1969. Вудсток\n1991. Linux\n2007. iPhone", "1969. Вудсток\n1991. Linux\n2007. iPhone")]
+    [InlineData("5. пять\n4. четыре\n3. три\n2. два\n1. один", "5. пять\n4. четыре\n3. три\n2. два\n1. один")]
+    [InlineData("1. one\n2. two\n2. two again\n10. ten", "1. one\n2. two\n2. two again\n10. ten")]
+    [InlineData("5. five\n6. six", "5. five\n6. six")]
+    [InlineData("0. zero\n1. one", "0. zero\n1. one")]
+    [InlineData("007. bond\n8. next", "7. bond\n8. next")]
+    [InlineData("1. top\n\n   10. ten\n   20. twenty\n2. next", "1. top\n  10. ten\n  20. twenty\n2. next")]
+    [InlineData("> 3. a\n> 2. b\n> 1. c", "3. a\n2. b\n1. c")]
+    public void OrderedList_KeepsNumbersFromSource(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("1. one\n1. two\n1. three", "1. one\n2. two\n3. three")]
+    [InlineData("3. a\n3. b\n3. c", "3. a\n4. b\n5. c")]
+    [InlineData("1. top\n   1. a\n   1. b\n1. next", "1. top\n  1. a\n  2. b\n2. next")]
+    public void OrderedList_WithOneNumberForAllItems_IsNumberedConsecutively(string markdown, string expected)
     {
         Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
     }
@@ -483,6 +506,73 @@ public class TelegramMarkdownConverterTests
         ConversionAssert.Parts(markdown, 16);
     }
 
+    // ---- Незнакомый тег - это текст ----
+
+    [Theory]
+    [InlineData("Используйте Task<T>, а не List<int>.", "Используйте Task<T>, а не List<int>.")]
+    [InlineData("Нажмите <Enter>, потом <Ctrl>+<C>.", "Нажмите <Enter>, потом <Ctrl>+<C>.")]
+    [InlineData("kubectl logs <pod-name> -n <namespace>", "kubectl logs <pod-name> -n <namespace>")]
+    [InlineData("Добавьте <input type=\"text\" name=\"q\"> в </form>", "Добавьте <input type=\"text\" name=\"q\"> в </form>")]
+    [InlineData("**Option<T>** и *Result<T, E>*", "Option<T> и Result<T, E>")]
+    [InlineData("<b>Task<int></b> &amp; <K extends keyof T>", "Task<int> & <K extends keyof T>")]
+    public void UnknownHtmlTag_IsShownAsWritten(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("Откройте файл:\n\n<filename>\nи найдите строку\nс настройками", "Откройте файл:\n\n<filename>\nи найдите строку\nс настройками")]
+    [InlineData("<T>\n\nтекст", "<T>\n\nтекст")]
+    [InlineData("</Enter>\nстрока\nещё строка", "</Enter>\nстрока\nещё строка")]
+    [InlineData("</script>\nстрока\nещё строка", "</script>\nстрока\nещё строка")]
+    public void LineWithUnknownTag_DoesNotStartHtmlBlock(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
+    [Theory]
+    [InlineData("<style>\n#header { color: red; }\n.x_y { margin: 0; }\n</style>", "<style>\n#header { color: red; }\n.x_y { margin: 0; }\n</style>")]
+    [InlineData("<script>\nif (a < b && c > d) { alert(\"*x*\"); }\n</script>", "<script>\nif (a < b && c > d) { alert(\"*x*\"); }\n</script>")]
+    [InlineData("Поле:\n<textarea rows=\"2\">\n**не жирный**\n</textarea>", "<textarea rows=\"2\">\n**не жирный**\n</textarea>")]
+    [InlineData("  <style>\n  #a { }\n  #b { }\n  </style>", "<style>\n  #a { }\n  #b { }\n  </style>")]
+    public void ScriptStyleOrTextareaBlock_IsShownAsWrittenInCodeBlock(string markdown, string block)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        // Внутри код, а не Markdown: ни заголовков из #, ни курсива из *x*, ни склеенных строк
+        AssertEntity(result, TelegramParsedEntityType.Pre, block);
+    }
+
+    [Fact]
+    public void ScriptOrStyleTagWithoutClosingTag_DoesNotSwallowTheRest()
+    {
+        // Без </style> блок тянулся бы до конца ответа: тег здесь - просто слово в тексте
+        var result = ConversionAssert.Convert("<style> задаёт стили страницы,\n<script> подключает скрипт.\n\n**Итог:** оба тега живут в <head>.");
+
+        Assert.Equal("<style> задаёт стили страницы,\n<script> подключает скрипт.\n\nИтог: оба тега живут в <head>.", result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Bold, "Итог:");
+        Assert.DoesNotContain(result.Entities, static entity => entity.Type is TelegramParsedEntityType.Pre or TelegramParsedEntityType.PreCode);
+    }
+
+    [Fact]
+    public void LineWithUnknownTag_KeepsMarkdownBelow()
+    {
+        var result = ConversionAssert.Convert("<Enter>\n**жирный**\n_курсив_");
+
+        Assert.Equal("<Enter>\nжирный\nкурсив", result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Bold, "жирный");
+        AssertEntity(result, TelegramParsedEntityType.Italic, "курсив");
+    }
+
+    [Theory]
+    [InlineData("<div>\nUse List<int> here\n</div>", "Use List<int> here")]
+    [InlineData("<p>Press <kbd>Ctrl</kbd> + <Enter></p>", "Press Ctrl + <Enter>")]
+    [InlineData("| Тип | Пример |\n|---|---|\n| Task<T> | List<int> и <br> <b>b</b> |", "Тип | Пример\nTask<T> | List<int> и   b")]
+    public void UnknownHtmlTag_IsTextInsideHtmlAndTables(string markdown, string expected)
+    {
+        Assert.Equal(expected, ConversionAssert.Convert(markdown).Text);
+    }
+
     [Fact]
     public void HtmlBlock_ManyUnclosedTags_IsLinear()
     {
@@ -560,6 +650,108 @@ public class TelegramMarkdownConverterTests
         Assert.DoesNotContain("​", output, StringComparison.Ordinal);
         Assert.Equal(expected, result.Text);
         Assert.Contains(result.Entities, static entity => entity.Type == TelegramParsedEntityType.Italic);
+    }
+
+    // ---- Код внутри ссылки и спойлера: ссылка и спойлер остаются ----
+
+    [Theory]
+    [InlineData("[`src/x.cs`](https://example.com/src/x.cs)", "src/x.cs")]
+    [InlineData("См. [файл `y.cs`](https://example.com/y) рядом", "файл y.cs")]
+    [InlineData("**[`z.cs`](https://example.com/z)**", "z.cs")]
+    [InlineData("<a href=\"https://example.com/h\"><code>h.cs</code></a>", "h.cs")]
+    public void CodeInsideLink_KeepsLink(string markdown, string linkText)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        // Так сущности увидит получатель: код поверх всей ссылки Telegram оставил бы вместо неё
+        var shown = TelegramSentEntities.Fix(result.Entities);
+        Assert.Contains(shown, entity => entity.Type == TelegramParsedEntityType.TextUrl && result.Text.Substring(entity.Offset, entity.Length) == linkText);
+    }
+
+    [Theory]
+    [InlineData("Ответ: ||`42`||", "42")]
+    [InlineData("||ответ `43` тут||", "ответ 43 тут")]
+    [InlineData("||**`44`**||", "44")]
+    [InlineData("<tg-spoiler><code>45</code></tg-spoiler>", "45")]
+    [InlineData("<tg-spoiler><pre>46\n47</pre></tg-spoiler>", "46\n47")]
+    public void CodeInsideSpoiler_StaysHidden(string markdown, string hidden)
+    {
+        ArgumentNullException.ThrowIfNull(hidden);
+        var result = ConversionAssert.Convert(markdown);
+
+        // Код не может быть частью спойлера: Telegram снял бы спойлер со всего, что было кодом
+        var shown = TelegramSentEntities.Fix(result.Entities);
+        var start = result.Text.IndexOf(hidden, StringComparison.Ordinal);
+        Assert.True(start >= 0, result.Text);
+        for (var i = start; i < start + hidden.Length; i++)
+        {
+            var position = i;
+            Assert.True(
+                char.IsWhiteSpace(result.Text[position]) || shown.Any(entity => entity.Type == TelegramParsedEntityType.Spoiler && entity.Offset <= position && position < entity.Offset + entity.Length),
+                $"Символ «{result.Text[position]}» на позиции {position} не под спойлером: «{result.Text}»");
+        }
+    }
+
+    // ---- Не больше 100 сущностей в части ----
+
+    [Fact]
+    public void Parts_ManyInlineCodes_AreSplitBeforeTelegramDropsEntities()
+    {
+        var codes = Enumerable.Range(1, 250).Select(static i => string.Create(CultureInfo.InvariantCulture, $"c{i}")).ToArray();
+        var markdown = "Команды: " + string.Join(", ", codes.Select(static code => "`" + code + "`")) + ".";
+
+        // Каждая часть проверяется в ConversionAssert: не больше 100 сущностей так, как их отправит tdlib
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count >= 3);
+        var shownCodes = parts.SelectMany(static part => part.Entities.Where(static entity => entity.Type == TelegramParsedEntityType.Code).Select(entity => part.Text.Substring(entity.Offset, entity.Length)));
+        Assert.Equal(codes, shownCodes);
+        // Режется по лимиту сущностей, а не намного раньше
+        Assert.True(TelegramSentEntities.Count(parts[0].Entities) > 90);
+    }
+
+    [Fact]
+    public void Parts_ListWithManyLinks_KeepEveryLink()
+    {
+        // Три сущности на короткий пункт: по длине в часть влезло бы около 60 пунктов, по числу сущностей - 33
+        var markdown = string.Join('\n', Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"- **П{i}:** [д{i}](https://e.x/{i}) и `k{i}`")));
+
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count >= 5);
+        var links = parts.SelectMany(static part => part.Entities.Where(static entity => entity.Type == TelegramParsedEntityType.TextUrl)).Select(static entity => entity.Argument).ToList();
+        Assert.Equal(Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"https://e.x/{i}")), links);
+        // Части режутся между пунктами
+        Assert.All(parts, static part => Assert.StartsWith("• П", part.Text, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Parts_NestedStyles_AreCountedAsTelegramSplitsThem()
+    {
+        // Курсив внутри жирного: tdlib режет жирный на два куска, сущностей уходит больше, чем написано
+        var markdown = string.Join(' ', Enumerable.Range(1, 150).Select(static i => string.Create(CultureInfo.InvariantCulture, $"**жирный _курсив {i}_ ещё**")));
+
+        var parts = ConversionAssert.Parts(markdown);
+
+        Assert.True(parts.Count > 1);
+        Assert.Equal(150, parts.Sum(static part => part.Entities.Count(static entity => entity.Type == TelegramParsedEntityType.Italic)));
+    }
+
+    // ---- Ссылка в таблице не теряет адрес ----
+
+    [Theory]
+    [InlineData("| Файл |\n|---|\n| [README.md](https://example.com/README.md) |", "Файл\nREADME.md (https://example.com/README.md)")]
+    [InlineData("| Файл |\n|---|\n| [`src/x.cs`](https://example.com/x) |", "Файл\nsrc/x.cs (https://example.com/x)")]
+    [InlineData("| a |\n|---|\n| [https://x.y](https://x.y) |", "a\nhttps://x.y")]
+    [InlineData("| a |\n|---|\n| [](https://x.y/empty) |", "a\nhttps://x.y/empty")]
+    [InlineData("| a |\n|---|\n| ![logo](https://x.y/l.png) |", "a\nlogo (https://x.y/l.png)")]
+    [InlineData("| a |\n|---|\n| [docs][d] |\n\n[d]: https://x.y/docs", "a\ndocs (https://x.y/docs)")]
+    public void Table_LinkKeepsAddressAsText(string markdown, string expected)
+    {
+        var result = ConversionAssert.Convert(markdown);
+
+        Assert.Equal(expected, result.Text);
+        AssertEntity(result, TelegramParsedEntityType.Pre, expected);
     }
 
     // ---- Неизвестное выделение показывается как написано ----

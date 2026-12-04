@@ -12,6 +12,10 @@ namespace TgLlmBot.Services.Telegram.Markdown.Internal.Formatting;
 ///     <list type="bullet">
 ///         <item>цитата и блок кода всегда начинаются с новой строки;</item>
 ///         <item>внутри кода других сущностей не бывает, цитаты не вкладываются в цитаты, ссылки - в ссылки;</item>
+///         <item>
+///             внутри ссылки и спойлера кода нет: код в ссылке Telegram оставляет вместо ссылки (<c>[`файл`](url)</c> теряет адрес),
+///             а спойлер на коде снимает (<c>||`42`||</c> показывает ответ) - такой текст идёт без моноширинного шрифта;
+///         </item>
 ///         <item>одинаковый стиль не вкладывается сам в себя (жирный внутри жирного просто остаётся жирным);</item>
 ///         <item>
 ///             сущность, закрытая не по порядку (непарные HTML-теги), закрывается вместе со всеми, что открыты поверх неё,
@@ -51,11 +55,6 @@ internal sealed class FormattedTextBuilder
     ///     Окажется ли следующий символ в начале строки.
     /// </summary>
     public bool IsAtLineStart => _text.Length == 0 || _pendingNewLines > 0 || _atLineStart;
-
-    /// <summary>
-    ///     Открыт ли сейчас блок кода.
-    /// </summary>
-    public bool IsInsidePre => IsOpen(TelegramEntityType.Pre);
 
     /// <summary>
     ///     Просит, чтобы следующий текст начался не менее чем после <paramref name="count" /> переводов строки
@@ -181,6 +180,13 @@ internal sealed class FormattedTextBuilder
         if (IsOpen(type))
         {
             // Жирный внутри жирного, цитата внутри цитаты, ссылка внутри ссылки - остаётся внешняя сущность
+            return default;
+        }
+
+        var isCode = type is TelegramEntityType.Code or TelegramEntityType.Pre;
+        if (isCode && (IsOpen(TelegramEntityType.TextLink) || IsOpen(TelegramEntityType.Spoiler)))
+        {
+            // Код в ссылке или спойлере Telegram не покажет: пропала бы ссылка или открылся бы спойлер
             return default;
         }
 
