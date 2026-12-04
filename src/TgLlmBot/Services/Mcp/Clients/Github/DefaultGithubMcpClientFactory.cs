@@ -13,6 +13,16 @@ namespace TgLlmBot.Services.Mcp.Clients.Github;
 public class DefaultGithubMcpClientFactory : IGithubMcpClientFactory
 {
     public const string GithubHttpClientName = $"http-client-factory-{nameof(McpClientName.Github)}";
+
+    /// <summary>
+    ///     Заголовок удалённого GitHub MCP-сервера: с ним сервер отдаёт только читающие инструменты.
+    /// </summary>
+    /// <remarks>
+    ///     PAT у бота один на всех и только на чтение: пишущие инструменты всё равно бы падали,
+    ///     а их описания занимали бы контекст. Сервер, который заголовок не знает (например,
+    ///     локальный), отфильтрует уже сам бот - по пометке <c>readOnlyHint</c> инструмента.
+    /// </remarks>
+    private const string ReadOnlyHeaderName = "X-MCP-Readonly";
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILoggerFactory _loggerFactory;
 
@@ -43,7 +53,8 @@ public class DefaultGithubMcpClientFactory : IGithubMcpClientFactory
                 Name = nameof(McpClientName.Github),
                 AdditionalHeaders = new Dictionary<string, string>
                 {
-                    { "Authorization", $"Bearer {_options.GithubPat}" }
+                    { "Authorization", $"Bearer {_options.GithubPat}" },
+                    { ReadOnlyHeaderName, "true" }
                 }
             },
             httpClient,

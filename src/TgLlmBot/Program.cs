@@ -49,6 +49,7 @@ using TgLlmBot.Services.DataAccess.Limits;
 using TgLlmBot.Services.DataAccess.MediaDescriptions;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
+using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Descriptions;
 using TgLlmBot.Services.Llm.Multimodal;
 using TgLlmBot.Services.Mcp.Clients.Exa;
@@ -79,9 +80,37 @@ public partial class Program
 
     private static readonly TimeSpan MediaSweepInterval = TimeSpan.FromMinutes(5);
 
-    private static readonly TimeSpan LlmRequestTimeout = TimeSpan.FromSeconds(3600);
+    /// <summary>
+    ///     Таймаут одного HTTP-запроса к основной модели. На весь запрос вместе с вызовами
+    ///     инструментов у обработчика свой, общий дедлайн.
+    /// </summary>
+    private static readonly TimeSpan LlmRequestTimeout = TimeSpan.FromMinutes(5);
 
-    private static readonly TimeSpan LlmMediaRequestTimeout = TimeSpan.FromSeconds(600);
+    /// <summary>
+    ///     Таймаут одного HTTP-запроса описателя вложений.
+    /// </summary>
+    private static readonly TimeSpan LlmMediaRequestTimeout = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    ///     Повторы запроса к модели: один, и только на ошибку соединения или 5xx - не на таймаут.
+    /// </summary>
+    private const int LlmMaxRetries = 1;
+
+    /// <summary>
+    ///     Пауза перед повтором запроса к модели: сервер модели, отдавший 5xx, обычно перезапускается.
+    /// </summary>
+    private static readonly TimeSpan LlmRetryDelay = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    ///     Сколько раундов модель может вызывать инструменты в одном запросе. На последнем
+    ///     инструменты у неё забираются, и она обязана ответить текстом.
+    /// </summary>
+    private const int LlmMaxToolIterations = 8;
+
+    /// <summary>
+    ///     Таймаут одного вызова инструмента (MCP-сервера или встроенного).
+    /// </summary>
+    private static readonly TimeSpan LlmToolCallTimeout = TimeSpan.FromSeconds(60);
 
     [SuppressMessage("ReSharper", "ConvertToUsingDeclaration")]
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
@@ -155,7 +184,12 @@ public partial class Program
             if (github is not null)
             {
                 var githubTools = await github.ListToolsAsync();
-                toolsProvider.AddTools(githubTools);
+                // PAT у бота общий и только на чтение: пишущие инструменты всё равно бы падали,
+                // а их описания съедали бы контекст каждого запроса
+                var readOnlyTools = McpToolFilters.SelectReadOnly(githubTools);
+                var mcpLogger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger<Program>();
+                LogGithubToolsFiltered(mcpLogger, readOnlyTools.Length, githubTools.Count);
+                toolsProvider.AddTools(readOnlyTools);
             }
 
             var exa = asyncScope.ServiceProvider.GetKeyedService<McpClient>(McpClientName.Exa);
@@ -166,6 +200,9 @@ public partial class Program
             }
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "GitHub MCP: {ReadOnlyCount} of {TotalCount} tools are read-only and available to the LLM")]
+    private static partial void LogGithubToolsFiltered(ILogger logger, int readOnlyCount, int totalCount);
 
     private static HostApplicationBuilder CreateHostApplicationBuilder(
         string[] args,
@@ -272,6 +309,8 @@ public partial class Program
                 {
                     Endpoint = config.Llm.Endpoint,
                     NetworkTimeout = LlmRequestTimeout,
+                    // Явная политика: у ClientRetryPolicy.Default три повтора без паузы, в том числе на таймаут
+                    RetryPolicy = new LlmRetryPolicy(LlmMaxRetries, LlmRetryDelay, loggerFactory),
                     Transport = new HttpClientPipelineTransport(httpClient, true, loggerFactory)
                 });
         });
@@ -291,9 +330,14 @@ public partial class Program
                 .AsBuilder()
                 .UseLogging(loggerFactory)
                 .Build();
+            var toolInvoker = new LlmToolInvoker(LlmToolCallTimeout, loggerFactory.CreateLogger<LlmToolInvoker>());
             return new MultimodalChatClient(logging, disableThinking: false)
                 .AsBuilder()
-                .UseFunctionInvocation()
+                .UseFunctionInvocation(loggerFactory, functionInvocation =>
+                {
+                    functionInvocation.MaximumIterationsPerRequest = LlmMaxToolIterations;
+                    functionInvocation.FunctionInvoker = toolInvoker.InvokeAsync;
+                })
                 .Build();
         });
         // LLM - Media (тот же инстанс модели, но без инструментов: компактные описания вложений
@@ -310,6 +354,7 @@ public partial class Program
                 {
                     Endpoint = config.Llm.Endpoint,
                     NetworkTimeout = LlmMediaRequestTimeout,
+                    RetryPolicy = new LlmRetryPolicy(LlmMaxRetries, LlmRetryDelay, loggerFactory),
                     Transport = new HttpClientPipelineTransport(httpClient, true, loggerFactory)
                 });
         });
@@ -357,6 +402,7 @@ public partial class Program
         // LLM Chat
         builder.Services.AddModelInfoTool();
         builder.Services.AddSingleton(new DefaultLlmChatHandlerOptions(config.Telegram.BotName, config.Llm.DefaultResponse));
+        builder.Services.AddSingleton<LlmResponseDelivery>();
         builder.Services.AddSingleton<ILlmChatHandler, DefaultLlmChatHandler>();
         // DataAccess
         builder.Services.AddDbContext<BotDbContext>(dbContextOptions =>

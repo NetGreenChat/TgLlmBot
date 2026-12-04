@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
+using System.ClientModel.Primitives;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -9,6 +12,7 @@ using Microsoft.Extensions.AI;
 using OpenAI.Chat;
 using TgLlmBot.Services.Media;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
+using OpenAIChatMessage = OpenAI.Chat.ChatMessage;
 
 namespace TgLlmBot.Services.Llm.Multimodal;
 
@@ -20,27 +24,46 @@ namespace TgLlmBot.Services.Llm.Multimodal;
 ///         Части <c>image_url</c> и <c>video_url</c> не выражаются средствами Microsoft.Extensions.AI:
 ///         коннектор OpenAI неизвестные ему контенты выбрасывает молча, а видео не умеет вовсе.
 ///         Поэтому на каждый раунд запроса (при tool calls их бывает несколько) этот клиент
-///         подменяет массив <c>$.messages</c> целиком: конвертация сообщений в формат провайдера
-///         и медиа-части дописываются здесь. Массив подменяется JsonPatch-ем через
+///         подменяет массив <c>$.messages</c> целиком. Массив подменяется JsonPatch-ем через
 ///         <see cref="ChatOptions.RawRepresentationFactory" /> - точечный патч по индексу внутри
 ///         <c>$.messages</c> затирает остальной массив, заменять можно только целиком.
 ///     </para>
 ///     <para>
+///         Сообщения без вложений сериализует сам OpenAI SDK - тем же преобразованием, что и
+///         коннектор Microsoft.Extensions.AI
+///         (<see cref="MicrosoftExtensionsAIChatExtensions.AsOpenAIChatMessages" />): системный
+///         промпт, вызовы инструментов и их результаты уходят байт в байт так же, как в запросах
+///         без вложений. Своими руками собирается только сообщение с вложениями: медиа-части
+///         встают перед его текстом.
+///     </para>
+///     <para>
+///         Фабрика вызывающего кода не теряется: сначала вызывается она (патчи
+///         <see cref="LlmRawRequestFactory" /> и любые другие), а свои патчи накладываются поверх.
+///         Опции вызывающего не меняются - клиент работает с их копией.
+///     </para>
+///     <para>
 ///         Клиент обязан стоять в пайплайне ниже <see cref="FunctionInvokingChatClient" />: тот
 ///         на каждом раунде дополняет список сообщений вызовами инструментов и их результатами,
-///         и фабрика должна сериализовывать актуальный список, а не тот, с которого начали.
+///         и тело должно собираться из актуального списка, а не из того, с которого начали.
 ///         Вниз по пайплайну маркеры не идут - их место занимают короткие текстовые заглушки,
 ///         чтобы логи не тонули в base64 (тело запроса всё равно целиком заменяет патч).
 ///     </para>
 /// </remarks>
 public sealed class MultimodalChatClient : DelegatingChatClient
 {
-    private static readonly JsonSerializerOptions SerializationOptions = new(JsonSerializerDefaults.General)
+    /// <summary>
+    ///     Те же правила записи, что у OpenAI SDK: кириллица и base64 (в том числе «+») не экранируются.
+    /// </summary>
+    private static readonly JsonWriterOptions WriterOptions = new()
     {
-        // Кириллицу в промпте не экранируем: и в логах читаемо, и тело запроса меньше
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        WriteIndented = false
+        Indented = false
     };
+
+    /// <summary>
+    ///     Формат, в котором OpenAI SDK пишет модели в тело запроса.
+    /// </summary>
+    private static readonly ModelReaderWriterOptions WireOptions = new("W");
 
     private readonly bool _disableThinking;
 
@@ -57,17 +80,19 @@ public sealed class MultimodalChatClient : DelegatingChatClient
     {
         ArgumentNullException.ThrowIfNull(messages);
         var roundMessages = messages.ToList();
-        if (!roundMessages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
+        if (!HasAttachedMedia(roundMessages))
         {
             return base.GetResponseAsync(roundMessages, options, cancellationToken);
         }
 
-        // Список раунда копируется в замыкание: фабрика вызывается коннектором по одному разу
-        // на каждый запрос, и каждый раз должна сериализовывать именно этот раунд
-        options ??= new ChatOptions();
+        // Тело раунда собирается сразу: фабрика вызывается коннектором по одному разу на запрос,
+        // и каждый раз должна отдавать именно этот раунд
+        var messagesJson = SerializeRoundMessages(roundMessages, options);
+        var callerFactory = options?.RawRepresentationFactory;
         var disableThinking = _disableThinking;
-        options.RawRepresentationFactory = _ => CreatePatchedOptions(roundMessages, disableThinking);
-        return base.GetResponseAsync(ReplaceMarkersWithPlaceholders(roundMessages), options, cancellationToken);
+        var roundOptions = options?.Clone() ?? new ChatOptions();
+        roundOptions.RawRepresentationFactory = client => CreatePatchedOptions(callerFactory, client, messagesJson, disableThinking);
+        return base.GetResponseAsync(ReplaceMarkersWithPlaceholders(roundMessages), roundOptions, cancellationToken);
     }
 
     /// <summary>
@@ -81,7 +106,7 @@ public sealed class MultimodalChatClient : DelegatingChatClient
     {
         ArgumentNullException.ThrowIfNull(messages);
         var roundMessages = messages.ToList();
-        if (roundMessages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
+        if (HasAttachedMedia(roundMessages))
         {
             throw new NotSupportedException("Streaming requests with attached media are not supported.");
         }
@@ -89,18 +114,23 @@ public sealed class MultimodalChatClient : DelegatingChatClient
         return base.GetStreamingResponseAsync(roundMessages, options, cancellationToken);
     }
 
-    private static ChatCompletionOptions CreatePatchedOptions(IReadOnlyList<ChatMessage> roundMessages, bool disableThinking)
+    private static bool HasAttachedMedia(List<ChatMessage> messages)
     {
-        var messagesJson = SerializeRoundMessages(roundMessages);
-        var videoMediaIoKwargsJson = BuildVideoMediaIoKwargs(roundMessages);
-        var options = new ChatCompletionOptions();
+        return messages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent));
+    }
+
+    /// <summary>
+    ///     Опции запроса от фабрики вызывающего кода с наложенными поверх патчами этого клиента.
+    /// </summary>
+    private static ChatCompletionOptions CreatePatchedOptions(
+        Func<IChatClient, object?>? callerFactory,
+        IChatClient client,
+        byte[] messagesJson,
+        bool disableThinking)
+    {
+        var options = callerFactory?.Invoke(client) as ChatCompletionOptions ?? new ChatCompletionOptions();
 #pragma warning disable SCME0001 // JsonPatch is for evaluation purposes only and is subject to change
         options.Patch.Set("$.messages"u8, messagesJson);
-        if (videoMediaIoKwargsJson is not null)
-        {
-            options.Patch.Set("$.media_io_kwargs.video"u8, videoMediaIoKwargsJson);
-        }
-
         if (disableThinking)
         {
             // Рассуждения выключены: описание вложения нужно целиком, а не в виде обрубленного
@@ -113,167 +143,161 @@ public sealed class MultimodalChatClient : DelegatingChatClient
 
     /// <summary>
     ///     Сообщения раунда в формате провайдера: то же, что сериализовал бы сам коннектор,
-    ///     плюс медиа-части <c>image_url</c>/<c>video_url</c> на месте маркеров.
+    ///     плюс медиа-части <c>image_url</c>/<c>video_url</c> перед текстом сообщения с вложениями.
     /// </summary>
-    private static byte[] SerializeRoundMessages(IReadOnlyList<ChatMessage> messages)
+    private static byte[] SerializeRoundMessages(List<ChatMessage> messages, ChatOptions? options)
     {
-        var result = new List<object>(messages.Count);
-        foreach (var message in messages)
+        // Буфер сразу под всё тело: base64 вложений - мегабайты, и перевыделять их по ходу записи накладно
+        var estimate = messages.Sum(static message => message.Contents.Sum(static content => content switch
         {
-            var role = message.Role.Value switch
+            AttachedMediaContent attached => (long) attached.Media.DataUrl.Length,
+            TextContent text => text.Text.Length * 2L,
+            _ => 256L
+        }));
+        var buffer = new ArrayBufferWriter<byte>((int) Math.Min(estimate + 4096, Array.MaxLength));
+        using (var writer = new Utf8JsonWriter(buffer, WriterOptions))
+        {
+            writer.WriteStartArray();
+            // Instructions коннектор превращает в системное сообщение перед остальными - так же и здесь
+            var instructions = options?.Instructions;
+            if (!string.IsNullOrWhiteSpace(instructions))
             {
-                "assistant" => "assistant",
-                "system" => "system",
-                "tool" => "tool",
-                _ => "user"
-            };
-            var text = string.Concat(message.Contents.OfType<TextContent>().Select(static content => content.Text));
-            var media = message.Contents.OfType<AttachedMediaContent>()
-                .Select(static content => content.Media)
-                .ToList();
-            var toolCalls = message.Contents.OfType<FunctionCallContent>()
-                .Select(static call => new
+                WriteSdkMessage(writer, new SystemChatMessage(instructions));
+            }
+
+            foreach (var message in messages)
+            {
+                var media = message.Contents
+                    .OfType<AttachedMediaContent>()
+                    .Select(static content => content.Media)
+                    .ToArray();
+                var withoutMedia = media.Length is 0 ? message : WithoutMedia(message);
+                foreach (var sdkMessage in new[] { withoutMedia }.AsOpenAIChatMessages())
                 {
-                    id = call.CallId,
-                    type = "function",
-                    function = new
+                    if (media.Length is 0)
                     {
-                        name = call.Name,
-                        arguments = JsonSerializer.Serialize(call.Arguments, SerializationOptions)
+                        WriteSdkMessage(writer, sdkMessage);
                     }
-                })
-                .Cast<object>()
-                .ToList();
-
-            // Результаты инструментов живут в отдельных tool-сообщениях - как их сериализует
-            // сам коннектор: строка уезжает как есть, всё прочее - JSON-ом
-            foreach (var functionResult in message.Contents.OfType<FunctionResultContent>())
-            {
-                result.Add(new Dictionary<string, object?>
-                {
-                    ["role"] = "tool",
-                    ["tool_call_id"] = functionResult.CallId,
-                    ["content"] = functionResult.Result is string resultText
-                        ? resultText
-                        : JsonSerializer.Serialize(functionResult.Result, SerializationOptions)
-                });
-            }
-
-            if (message.Contents.OfType<FunctionResultContent>().Any()
-                && text.Length is 0
-                && toolCalls.Count is 0
-                && media.Count is 0)
-            {
-                continue;
-            }
-
-            if (role is "assistant" && toolCalls.Count > 0)
-            {
-                var assistantMessage = new Dictionary<string, object?>
-                {
-                    ["role"] = role,
-                    ["tool_calls"] = toolCalls
-                };
-                if (text.Length > 0)
-                {
-                    assistantMessage["content"] = text;
+                    else
+                    {
+                        WriteSdkMessageWithMedia(writer, sdkMessage, media);
+                    }
                 }
-
-                result.Add(assistantMessage);
-                continue;
             }
 
-            if (media.Count > 0)
-            {
-                // Медиа-части идут перед текстом: как видео, так и картинку модель должна
-                // увидеть раньше, чем текст о нём
-                var parts = new List<object>(media.Count + 1);
-                parts.AddRange(media.Select(BuildMediaPart));
-                parts.Add(new
-                {
-                    type = "text",
-                    text
-                });
-                result.Add(new Dictionary<string, object?>
-                {
-                    ["role"] = role,
-                    ["content"] = parts
-                });
-                continue;
-            }
-
-            result.Add(new Dictionary<string, object?>
-            {
-                ["role"] = role,
-                ["content"] = text
-            });
+            writer.WriteEndArray();
         }
 
-        return JsonSerializer.SerializeToUtf8Bytes(result, SerializationOptions);
+        return buffer.WrittenSpan.ToArray();
     }
 
     /// <summary>
-    ///     Часть сообщения с вложением: цепочка кадров отправляется тем же способом, что и
-    ///     видео, - data-url вида <c>data:video/jpeg;base64,кадр1,кадр2,...</c>, - так её
-    ///     понимает vLLM, а модель видит обычное видео.
+    ///     Сообщение ровно в том виде, в каком его пишет в тело запроса OpenAI SDK.
     /// </summary>
-    private static object BuildMediaPart(PreparedMedia media)
+    private static void WriteSdkMessage(Utf8JsonWriter writer, OpenAIChatMessage message)
     {
-        return media.Kind is PreparedMediaKind.Image
-            ? new
-            {
-                type = "image_url",
-                image_url = new
-                {
-                    url = media.DataUrl
-                }
-            }
-            : new
-            {
-                type = "video_url",
-                video_url = new
-                {
-                    url = media.DataUrl
-                }
-            };
+        var json = ModelReaderWriter.Write(message, WireOptions);
+        writer.WriteRawValue(json.ToMemory().Span, skipInputValidation: true);
     }
 
     /// <summary>
-    ///     Метаданные отправляемых кадров для <c>media_io_kwargs.video</c> либо
-    ///     <see langword="null" />, если кадры не отправляются.
+    ///     Сообщение с вложениями: поля - как у SDK, но <c>content</c> - массив, где сначала идут
+    ///     медиа-части (модель должна увидеть вложения раньше, чем текст о них), а потом текстовые
+    ///     части сообщения в том виде, в каком их записал SDK.
     /// </summary>
-    /// <remarks>
-    ///     Из них vLLM считает метки времени вида mm:ss, которые подставляет в промпт перед
-    ///     каждым кадром. Без метаданных он берёт fps = 1, и трёхсекундная петля стикера
-    ///     растянется для модели на шестнадцать секунд. Поле одно на весь запрос, поэтому
-    ///     при нескольких отрендеренных анимациях тайминг берётся от первой: точные метки
-    ///     времени нужны только стикерам, а стикер в одном сообщении бывает максимум один.
-    /// </remarks>
-    private static byte[]? BuildVideoMediaIoKwargs(IReadOnlyList<ChatMessage> messages)
+    private static void WriteSdkMessageWithMedia(Utf8JsonWriter writer, OpenAIChatMessage message, PreparedMedia[] media)
     {
-        foreach (var message in messages)
+        var json = ModelReaderWriter.Write(message, WireOptions);
+        using var document = JsonDocument.Parse(json.ToMemory());
+        var root = document.RootElement;
+        writer.WriteStartObject();
+        var contentWritten = false;
+        foreach (var property in root.EnumerateObject())
         {
-            foreach (var content in message.Contents.OfType<AttachedMediaContent>())
+            if (property.NameEquals("content"u8))
             {
-                var animation = content.Media.Animation;
-                if (content.Media.Kind is not PreparedMediaKind.RenderedFrames || animation is null)
-                {
-                    continue;
-                }
-
-                var mediaIoKwargs = new
-                {
-                    fps = animation.SourceFps,
-                    frames_indices = animation.SourceFrameIndices,
-                    total_num_frames = animation.SourceFrameCount,
-                    duration = animation.SourceDuration.TotalSeconds,
-                    num_frames = animation.Frames.Length
-                };
-                return JsonSerializer.SerializeToUtf8Bytes(mediaIoKwargs, SerializationOptions);
+                WriteContentWithMedia(writer, property.Value, media);
+                contentWritten = true;
+                continue;
             }
+
+            property.WriteTo(writer);
         }
 
-        return null;
+        if (!contentWritten)
+        {
+            WriteContentWithMedia(writer, default, media);
+        }
+
+        writer.WriteEndObject();
+    }
+
+    private static void WriteContentWithMedia(Utf8JsonWriter writer, JsonElement content, PreparedMedia[] media)
+    {
+        writer.WritePropertyName("content"u8);
+        writer.WriteStartArray();
+        foreach (var item in media)
+        {
+            WriteMediaPart(writer, item);
+        }
+
+        switch (content.ValueKind)
+        {
+            case JsonValueKind.String:
+                writer.WriteStartObject();
+                writer.WriteString("type"u8, "text"u8);
+                writer.WritePropertyName("text"u8);
+                content.WriteTo(writer);
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                foreach (var part in content.EnumerateArray())
+                {
+                    part.WriteTo(writer);
+                }
+
+                break;
+        }
+
+        writer.WriteEndArray();
+    }
+
+    /// <summary>
+    ///     Медиа-часть сообщения: картинка - <c>image_url</c>, всё движущееся - <c>video_url</c>
+    ///     с файлом видео целиком (кадры из него нарежет сервер модели).
+    /// </summary>
+    private static void WriteMediaPart(Utf8JsonWriter writer, PreparedMedia media)
+    {
+        writer.WriteStartObject();
+        if (media.Kind is PreparedMediaKind.Image)
+        {
+            writer.WriteString("type"u8, "image_url"u8);
+            writer.WriteStartObject("image_url"u8);
+        }
+        else
+        {
+            writer.WriteString("type"u8, "video_url"u8);
+            writer.WriteStartObject("video_url"u8);
+        }
+
+        writer.WriteString("url"u8, media.DataUrl);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+    }
+
+    /// <summary>
+    ///     Копия сообщения без маркеров вложений - её текст и роль сериализует SDK.
+    /// </summary>
+    private static ChatMessage WithoutMedia(ChatMessage message)
+    {
+        var contents = message.Contents
+            .Where(static content => content is not AttachedMediaContent)
+            .ToList();
+        return new(message.Role, contents)
+        {
+            AuthorName = message.AuthorName,
+            MessageId = message.MessageId
+        };
     }
 
     /// <summary>
@@ -296,7 +320,7 @@ public sealed class MultimodalChatClient : DelegatingChatClient
             {
                 if (content is AttachedMediaContent attached)
                 {
-                    contents.Add(new TextContent($"[медиа-вложение: {DescribePlaceholderKind(attached.Media)}, {attached.Media.PayloadBytes.ToString(System.Globalization.CultureInfo.InvariantCulture)} байт]"));
+                    contents.Add(new TextContent($"[медиа-вложение: {DescribePlaceholderKind(attached.Media)}, {attached.Media.PayloadBytes.ToString(CultureInfo.InvariantCulture)} байт]"));
                 }
                 else
                 {
@@ -316,7 +340,6 @@ public sealed class MultimodalChatClient : DelegatingChatClient
         {
             PreparedMediaKind.Image => "картинка",
             PreparedMediaKind.VideoFile => "видео",
-            PreparedMediaKind.RenderedFrames => "анимация",
             _ => "вложение"
         };
     }
