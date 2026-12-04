@@ -35,12 +35,15 @@ public class DefaultLlmLimitsService : ILlmLimitsService
         await using (var asyncScope = _serviceScopeFactory.CreateAsyncScope())
         {
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
-            var date = _timeProvider.GetUtcNow().Date.ToUniversalTime();
+            var date = _timeProvider.GetUtcNow().UtcDateTime.Date;
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbChatUsage.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbChatUsage.UserId)}", userId),
-                new NpgsqlParameter($"{nameof(DbChatUsage.Date)}", date));
+                [
+                    new NpgsqlParameter($"{nameof(DbChatUsage.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbChatUsage.UserId)}", userId),
+                    new NpgsqlParameter($"{nameof(DbChatUsage.Date)}", date)
+                ],
+                cancellationToken);
         }
     }
 
@@ -49,7 +52,7 @@ public class DefaultLlmLimitsService : ILlmLimitsService
         await using var asyncScope = _serviceScopeFactory.CreateAsyncScope();
 
         var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
-        var date = _timeProvider.GetUtcNow().Date.ToUniversalTime();
+        var date = _timeProvider.GetUtcNow().UtcDateTime.Date;
         var dbPersonalLimit = await dbContext.Limits.AsNoTracking()
             .Where(x => x.UserId == userId && x.ChatId == chatId)
             .FirstOrDefaultAsync(cancellationToken);
@@ -94,9 +97,12 @@ public class DefaultLlmLimitsService : ILlmLimitsService
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbUserLimit.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbUserLimit.UserId)}", userId),
-                new NpgsqlParameter($"{nameof(DbUserLimit.Limit)}", limit));
+                [
+                    new NpgsqlParameter($"{nameof(DbUserLimit.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbUserLimit.UserId)}", userId),
+                    new NpgsqlParameter($"{nameof(DbUserLimit.Limit)}", limit)
+                ],
+                cancellationToken);
         }
     }
 
@@ -113,8 +119,11 @@ public class DefaultLlmLimitsService : ILlmLimitsService
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbChatLimit.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbChatLimit.Limit)}", limit));
+                [
+                    new NpgsqlParameter($"{nameof(DbChatLimit.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbChatLimit.Limit)}", limit)
+                ],
+                cancellationToken);
         }
     }
 }

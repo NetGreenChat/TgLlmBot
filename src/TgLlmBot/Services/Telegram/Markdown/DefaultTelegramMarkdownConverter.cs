@@ -1,4 +1,3 @@
-using System;
 using Markdig;
 using Markdig.Extensions.EmphasisExtras;
 using TgLlmBot.Services.Telegram.Markdown.Internal;

@@ -151,7 +151,7 @@ public sealed class TelegramMarkdownRenderer
         {
             foreach (var inline in heading.Inline)
             {
-                RenderInline(inline, true);
+                RenderInline(inline);
             }
         }
 
@@ -451,7 +451,7 @@ public sealed class TelegramMarkdownRenderer
     private void RenderHtmlBlock(HtmlBlock html)
     {
         // Convert simple HTML tags to Telegram markdown
-        var content = html.Lines.ToString() ?? string.Empty;
+        var content = html.Lines.ToString();
         content = Regex.Replace(content, "<b>(.*?)</b>", "*$1*", RegexOptions.IgnoreCase);
         content = Regex.Replace(content, "<i>(.*?)</i>", "_$1_", RegexOptions.IgnoreCase);
         content = Regex.Replace(content, "<u>(.*?)</u>", "__$1__", RegexOptions.IgnoreCase);
@@ -462,7 +462,7 @@ public sealed class TelegramMarkdownRenderer
         _output.AppendLine(EscapeText(content) + "\n");
     }
 
-    private void RenderInline(Inline inline, bool insideFormatting = false)
+    private void RenderInline(Inline inline)
     {
         switch (inline)
         {
@@ -498,7 +498,7 @@ public sealed class TelegramMarkdownRenderer
                 {
                     foreach (var child in container)
                     {
-                        RenderInline(child, insideFormatting);
+                        RenderInline(child);
                     }
                 }
 
@@ -544,7 +544,7 @@ public sealed class TelegramMarkdownRenderer
             _output.Append(marker);
             foreach (var child in emphasis)
             {
-                RenderInline(child, true);
+                RenderInline(child);
             }
 
             _output.Append(marker);
@@ -560,7 +560,7 @@ public sealed class TelegramMarkdownRenderer
             // Use alt text from the image, or "Image" as fallback
             foreach (var child in link)
             {
-                RenderInline(child, true);
+                RenderInline(child);
             }
 
             // If no alt text was found, use a default
@@ -576,7 +576,7 @@ public sealed class TelegramMarkdownRenderer
             _output.Append('[');
             foreach (var child in link)
             {
-                RenderInline(child, true);
+                RenderInline(child);
             }
 
             _output.Append(CultureInfo.InvariantCulture, $"]({EscapeLinkUrl(link.Url ?? string.Empty)})");

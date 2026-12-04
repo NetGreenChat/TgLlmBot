@@ -142,6 +142,9 @@ public static class ChatTranscriptBuilder
     /// <summary>
     ///     Сообщение в виде текста: заголовок, строка реплая, строки вложений, текст.
     /// </summary>
+    /// <param name="entry">Логическое сообщение: одно сообщение чата или альбом.</param>
+    /// <param name="lookup">Поиск сообщений истории по id - для строки реплая.</param>
+    /// <param name="authors">Подписи участников чата.</param>
     /// <param name="botParticipant">
     ///     Подпись бота для текста без ролей. Если <see langword="null" />, сообщения бота
     ///     в такой текст не попадают (они уходят assistant-репликами), а реплай на них

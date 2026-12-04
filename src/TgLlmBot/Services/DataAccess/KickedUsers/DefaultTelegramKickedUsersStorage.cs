@@ -36,8 +36,11 @@ public class DefaultTelegramKickedUsersStorage : ITelegramKickedUsersStorage
             var dbContext = asyncScope.ServiceProvider.GetRequiredService<BotDbContext>();
             await dbContext.Database.ExecuteSqlRawAsync(
                 sql,
-                new NpgsqlParameter($"{nameof(DbKickedUser.ChatId)}", chatId),
-                new NpgsqlParameter($"{nameof(DbKickedUser.UserId)}", userId));
+                [
+                    new NpgsqlParameter($"{nameof(DbKickedUser.ChatId)}", chatId),
+                    new NpgsqlParameter($"{nameof(DbKickedUser.UserId)}", userId)
+                ],
+                cancellationToken);
         }
     }
 

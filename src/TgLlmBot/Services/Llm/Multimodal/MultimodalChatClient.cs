@@ -80,12 +80,13 @@ public sealed class MultimodalChatClient : DelegatingChatClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        if (messages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
+        var roundMessages = messages.ToList();
+        if (roundMessages.Any(static message => message.Contents.Any(static content => content is AttachedMediaContent)))
         {
             throw new NotSupportedException("Streaming requests with attached media are not supported.");
         }
 
-        return base.GetStreamingResponseAsync(messages, options, cancellationToken);
+        return base.GetStreamingResponseAsync(roundMessages, options, cancellationToken);
     }
 
     private static ChatCompletionOptions CreatePatchedOptions(IReadOnlyList<ChatMessage> roundMessages, bool disableThinking)

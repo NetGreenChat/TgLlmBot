@@ -29,9 +29,11 @@ public class SendStickerCommandHandler : AbstractCommandHandler<SendStickerComma
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        var userPrompt = $"{command.Message.Text?.Trim()?.ToLowerInvariant()}";
+        var userPrompt = $"{command.Message.Text?.Trim().ToLowerInvariant()}";
         if (string.IsNullOrWhiteSpace(userPrompt))
+        {
             return;
+        }
 
         var sticker = FromUserPrompt(userPrompt);
         if (sticker == null)

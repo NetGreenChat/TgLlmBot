@@ -1,5 +1,3 @@
-using System.ComponentModel.DataAnnotations;
-
 namespace TgLlmBot.Configuration.Options.Mcp;
 
 public class McpOptions
