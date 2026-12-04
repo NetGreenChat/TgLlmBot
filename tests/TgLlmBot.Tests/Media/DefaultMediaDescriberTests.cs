@@ -105,7 +105,7 @@ public class DefaultMediaDescriberTests
     }
 
     [Fact]
-    public async Task DescribeAsync_ExplainsWhiteBackgroundOfRenderedAnimatedSticker()
+    public async Task DescribeAsync_ExplainsGrayBackgroundOfRenderedAnimatedSticker()
     {
         using var chatClient = new RecordingChatClient(Reply("описание", ChatFinishReason.Stop));
         var describer = new DefaultMediaDescriber(chatClient, NullLogger<DefaultMediaDescriber>.Instance);
@@ -115,7 +115,9 @@ public class DefaultMediaDescriberTests
 
         var prompt = chatClient.LastUserText;
         Assert.Contains("перерисован в короткое видео", prompt, StringComparison.Ordinal);
-        Assert.Contains("Белый фон получился при отрисовке", prompt, StringComparison.Ordinal);
+        // Та же оговорка, что уйдёт и в основной запрос, - про серую подложку вместо прозрачного фона
+        Assert.Contains(PreparedMedia.RenderedAnimationBackgroundNote, prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("Белый фон", prompt, StringComparison.Ordinal);
     }
 
     [Fact]

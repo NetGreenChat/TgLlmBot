@@ -14,6 +14,21 @@ namespace TgLlmBot.Services.Media;
 /// </remarks>
 public sealed class PreparedMedia
 {
+    /// <summary>
+    ///     Оговорка для модели о фоне видео, собранного из кадров анимированного стикера
+    ///     (<see cref="Animation" /> не <see langword="null" />): без неё модель описывает серую
+    ///     подложку как часть рисунка.
+    /// </summary>
+    /// <remarks>
+    ///     Фон у стикера прозрачный, а кадры рисуются на ровном сером
+    ///     (<see cref="LottieFrameRenderer.BackgroundColor" />), чтобы были видны и белые, и тёмные
+    ///     детали. Формулировка выбрана по ответам настоящей модели: с ней она реже упоминает серый
+    ///     фон и чаще называет фон стикера прозрачным.
+    /// </remarks>
+    public const string RenderedAnimationBackgroundNote =
+        "Прозрачный фон стикера при отрисовке заменён ровным серым, чтобы были видны и белые, и тёмные детали. "
+        + "Серый фон частью стикера не является - не упоминай его.";
+
     private const string DataUrlPrefix = "data:";
 
     private const string Base64Marker = ";base64,";
@@ -53,7 +68,8 @@ public sealed class PreparedMedia
     /// </summary>
     /// <remarks>
     ///     Сам тайминг уже зашит в видео (частота кадров - кадры на длительность анимации), а здесь
-    ///     нужен затем, чтобы промпт мог сказать модели, откуда у видео белый фон.
+    ///     нужен затем, чтобы промпт мог сказать модели, откуда у видео серый фон
+    ///     (<see cref="RenderedAnimationBackgroundNote" />).
     /// </remarks>
     public RenderedAnimation? Animation { get; }
 

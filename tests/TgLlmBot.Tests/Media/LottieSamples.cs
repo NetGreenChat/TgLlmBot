@@ -233,6 +233,39 @@ internal static class LottieSamples
     }
 
     /// <summary>
+    ///     Неподвижный белый круг в центре - как белые значки, которые на белом фоне пропадали.
+    /// </summary>
+    public static string WhiteCircle()
+    {
+        const string circle = """{"ty":"el","p":{"a":0,"k":[256,256]},"s":{"a":0,"k":[200,200]}}""";
+        const string whiteFill = """{"ty":"fl","c":{"a":0,"k":[1,1,1,1]},"o":{"a":0,"k":100}}""";
+        return Wrap([ShapeLayer(1, $$"""[{"ty":"gr","it":[{{circle}},{{whiteFill}},{{ShapeTransform}}]}]""")]);
+    }
+
+    /// <summary>
+    ///     Анимация, которая ничего не рисует: у круга полностью прозрачная заливка.
+    /// </summary>
+    public static string Invisible()
+    {
+        const string transparentFill = """{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":0}}""";
+        return Wrap([ShapeLayer(1, $$"""[{"ty":"gr","it":[{{Ellipse}},{{transparentFill}},{{ShapeTransform}}]}]""")]);
+    }
+
+    /// <summary>
+    ///     Огромные кольца, обведённые мелким пунктиром и уменьшенные до размеров холста: проверку
+    ///     такая анимация проходит, но каждое кольцо - около 900 тысяч штрихов (сотня миллисекунд и
+    ///     десятки мегабайт на кадр). Нужна, чтобы проверить бюджет времени и памяти отрисовки.
+    /// </summary>
+    public static string DashedRings(int count)
+    {
+        const string ring = """{"ty":"el","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[200000,200000]}}""";
+        const string dashedStroke = """{"ty":"st","c":{"a":0,"k":[0,0,0,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":1},"lc":2,"lj":2,"d":[{"n":"d","nm":"dash","v":{"a":0,"k":0.35}},{"n":"g","nm":"gap","v":{"a":0,"k":0.35}},{"n":"o","nm":"offset","v":{"a":1,"k":[{"t":0,"s":[0],"i":{"x":[0.5],"y":[0.5]},"o":{"x":[0.5],"y":[0.5]}},{"t":179,"s":[100]}]}}]}""";
+        const string shrink = """{"ty":"tr","p":{"a":0,"k":[256,256]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[0.2,0.2]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}""";
+        var rings = string.Join(',', Enumerable.Repeat($$"""{"ty":"gr","it":[{{ring}},{{dashedStroke}},{{ShapeTransform}}]}""", count));
+        return Wrap([ShapeLayer(1, $$"""[{"ty":"gr","it":[{{rings}},{{shrink}}]}]""")]);
+    }
+
+    /// <summary>
     ///     Замкнутый путь на <paramref name="vertices" /> вершин: правильный многоугольник.
     /// </summary>
     private static string Polygon(int vertices)

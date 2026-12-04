@@ -20,8 +20,9 @@ public interface IAnimatedStickerRenderer
     /// <param name="cancellationToken">Токен отмены операции.</param>
     /// <returns>
     ///     Кадры в JPEG вместе с таймингом исходника либо неудача: постоянная - если это не Lottie,
-    ///     анимация не прошла проверку, не разобралась, не отрисовалась или не уложилась в бюджет
-    ///     времени; временная - если все слоты отрисовки заняты.
+    ///     анимация не прошла проверку, не разобралась, не нарисовала ничего видимого, не
+    ///     отрисовалась или не уложилась в бюджет времени или памяти; временная - если все слоты
+    ///     отрисовки заняты.
     /// </returns>
     Task<MediaOperationResult<RenderedAnimation>> RenderAsync(byte[] content, CancellationToken cancellationToken);
 }
