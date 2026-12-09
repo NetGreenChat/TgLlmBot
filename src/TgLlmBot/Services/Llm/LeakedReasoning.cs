@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.RegularExpressions;
 
 namespace TgLlmBot.Services.Llm;
@@ -15,60 +16,85 @@ namespace TgLlmBot.Services.Llm;
 ///         <c>&lt;/think:opensource&gt;</c>.
 ///     </para>
 ///     <para>
-///         Парсер справляется не всегда. Hy4-flash время от времени сразу закрывает блок рассуждений,
-///         потом рассуждает уже в тексте ответа и закрывает блок ещё раз. Парсер vLLM делит вывод по
-///         первому тегу, и в чат уходят рассуждения вместе со вторым тегом. Без парсера на сервере в
-///         ответ попадает весь блок <c>&lt;think&gt;...&lt;/think&gt;</c>.
+///         Парсер справляется не всегда. Hy4-flash часто сразу закрывает блок рассуждений, потом
+///         рассуждает уже в тексте ответа и закрывает блок ещё раз. Парсер vLLM делит вывод по
+///         первому тегу, и в чат уходят рассуждения вместе со вторым тегом. Бывает и наоборот: модель
+///         пишет ответ, закрывает его тегом, будто это были рассуждения, и останавливается или
+///         продолжает уже бессвязно; бывает, что посреди ответа открывает новый блок рассуждений.
+///         Без парсера на сервере в ответ попадает весь блок <c>&lt;think&gt;...&lt;/think&gt;</c>.
 ///     </para>
 ///     <para>
-///         Ответом считается текст после последнего закрывающего тега. Теги в коде (в обратных
-///         кавычках и в блоках кода) не в счёт: о них может идти речь в самом ответе. Открывающий
-///         тег не в самом начале текста - тоже признак разговора о тегах, а не утечки: такой текст
-///         не трогается.
+///         Текст делится тегами на куски. Ответ - кусок после последнего закрывающего тега. Если там
+///         пусто, ответ - первый кусок, до первого тега: так модель закрыла тегом уже написанный ответ,
+///         а дальше если что и писала, то не по делу. Если текст начинается с открывающего тега, первый
+///         кусок - рассуждения, и ответа нет. Если текст кончается открытым блоком рассуждений, ответ -
+///         кусок перед ним.
+///     </para>
+///     <para>
+///         Теги в коде (в обратных кавычках и в блоках кода) не в счёт: о них может идти речь в самом
+///         ответе. По той же причине текст не трогается, если открывающий тег без суффикса стоит не в
+///         самом начале: «рассуждения стоят между &lt;think&gt; и &lt;/think&gt;» - разговор о тегах,
+///         а не утечка. Тег с суффиксом чекпоинта в обычном тексте не встречается - это всегда утечка.
 ///     </para>
 /// </remarks>
 public static partial class LeakedReasoning
 {
-    private const string ClosingTagStart = "</think";
-
     /// <summary>
     ///     Текст ответа без утёкших рассуждений либо исходный текст, если утечки нет.
     /// </summary>
     /// <param name="text">Текст ответа модели.</param>
     /// <returns>
-    ///     Текст после последнего закрывающего тега рассуждений. Пустая строка, если после тега
-    ///     ничего нет: ответа модель так и не написала.
+    ///     Ответ без рассуждений и тегов. Пустая строка, если ответа модель так и не написала.
     /// </returns>
     public static string Strip(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        if (!text.Contains(ClosingTagStart, StringComparison.OrdinalIgnoreCase))
+        if (!text.Contains("think", StringComparison.OrdinalIgnoreCase))
         {
             return text;
         }
 
         var textStart = text.Length - text.AsSpan().TrimStart().Length;
-        var answerStart = -1;
+        var tags = new List<ThinkTag>();
         var scanner = new TagScanner(text);
         while (scanner.TryReadNextTag(out var tag))
         {
-            if (tag.IsClosing)
-            {
-                answerStart = tag.End;
-            }
-            else if (tag.Start != textStart)
+            if (!tag.IsClosing && !tag.HasSuffix && tag.Start != textStart)
             {
                 return text;
             }
+
+            tags.Add(tag);
         }
 
-        return answerStart < 0 ? text : text[answerStart..].TrimStart();
+        if (tags.Count == 0)
+        {
+            return text;
+        }
+
+        var last = tags[^1];
+        if (!last.IsClosing)
+        {
+            // Текст кончается открытым блоком рассуждений: ответ - кусок перед ним
+            var segmentStart = tags.Count > 1 ? tags[^2].End : 0;
+            return text[segmentStart..last.Start].Trim();
+        }
+
+        var afterLast = text[last.End..].TrimStart();
+        if (afterLast.Length > 0)
+        {
+            return afterLast;
+        }
+
+        // После последнего тега пусто: ответ - кусок до первого тега. Если текст начинается
+        // с открывающего тега, этот кусок пустой - ответа нет
+        return text[..tags[0].Start].Trim();
     }
 
-    [GeneratedRegex(@"\G<(/?)think(?::[^\s<>]*)?>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\G<(/?)think(:[^\s<>]*)?>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ThinkTagRegex();
 
-    private readonly record struct ThinkTag(int Start, int End, bool IsClosing);
+    private readonly record struct ThinkTag(int Start, int End, bool IsClosing, bool HasSuffix);
 
     /// <summary>
     ///     Находит теги рассуждений вне кода Markdown: вне блоков кода (<c>```</c>, <c>~~~</c>)
@@ -118,7 +144,7 @@ public static partial class LeakedReasoning
                     var match = ThinkTagRegex().Match(_text, _position);
                     if (match.Success)
                     {
-                        tag = new(_position, _position + match.Length, match.Groups[1].Length > 0);
+                        tag = new(_position, _position + match.Length, match.Groups[1].Length > 0, match.Groups[2].Success);
                         _position += match.Length;
                         _atLineStart = false;
                         return true;
