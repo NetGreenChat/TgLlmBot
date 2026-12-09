@@ -39,9 +39,51 @@ public class LeakedReasoningTests
     }
 
     [Fact]
-    public void Strip_ReturnsEmptyTextWhenNothingFollowsTheTag()
+    public void Strip_KeepsAnswerThatTheModelClosedWithTheTag()
     {
-        Assert.Equal(string.Empty, LeakedReasoning.Strip("Сначала подумаю, что ответить.</think>  \n"));
+        // Модель написала ответ и закрыла его тегом, будто это были рассуждения
+        const string answer = "На меме — Дженсен Хуанг, основатель NVIDIA.</think:opensource>  \n";
+
+        Assert.Equal("На меме — Дженсен Хуанг, основатель NVIDIA.", LeakedReasoning.Strip(answer));
+    }
+
+    [Fact]
+    public void Strip_TakesFirstPieceWhenNothingFollowsTheLastTag()
+    {
+        // После первого тега модель продолжила уже не по делу и снова закрыла блок
+        const string answer = "На меме — Дженсен Хуанг.</think:opensource>А ещё на картинке бронежилет.</think:opensource>";
+
+        Assert.Equal("На меме — Дженсен Хуанг.", LeakedReasoning.Strip(answer));
+    }
+
+    [Fact]
+    public void Strip_ReturnsEmptyTextForBlockThatIsOnlyReasoning()
+    {
+        Assert.Equal(string.Empty, LeakedReasoning.Strip("<think>\nСначала подумаю, что ответить.\n</think>  \n"));
+    }
+
+    [Fact]
+    public void Strip_TreatsSuffixedOpeningTagInTheMiddleAsLeak()
+    {
+        const string answer = "Пингвин с ножом. <think:opensource>Новое сообщение от vanbukin, нужно ответить.</think:opensource>Это мем «улыбаюсь, но нож настоящий».";
+
+        Assert.Equal("Это мем «улыбаюсь, но нож настоящий».", LeakedReasoning.Strip(answer));
+    }
+
+    [Fact]
+    public void Strip_KeepsAnswerBeforeReasoningBlockWhenNothingFollowsIt()
+    {
+        const string answer = "Пингвин с ножом. <think:opensource>Новое сообщение от vanbukin, нужно ответить.</think:opensource>";
+
+        Assert.Equal("Пингвин с ножом.", LeakedReasoning.Strip(answer));
+    }
+
+    [Fact]
+    public void Strip_DropsReasoningBlockLeftOpenAtTheEnd()
+    {
+        const string answer = "Чёрный кот выпрашивает пиццу. <think:opensource>Проверю, всё ли я описал";
+
+        Assert.Equal("Чёрный кот выпрашивает пиццу.", LeakedReasoning.Strip(answer));
     }
 
     [Fact]
