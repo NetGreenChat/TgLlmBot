@@ -41,6 +41,18 @@ public class DefaultMediaDescriberTests
     }
 
     [Fact]
+    public async Task DescribeAsync_DropsReasoningLeftInTheReply()
+    {
+        using var chatClient = new RecordingChatClient(Reply("The GIF shows a cat begging for pizza.</think:opensource>Чёрный кот выпрашивает пиццу.", ChatFinishReason.Stop));
+        var describer = new DefaultMediaDescriber(chatClient, NullLogger<DefaultMediaDescriber>.Instance);
+
+        var result = await describer.DescribeAsync(Request(PreparedMedia.VideoFile([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70], "video/mp4"), DbMediaKind.Animation, isAnimated: true), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MediaDescriptionStatus.Described, result.Status);
+        Assert.Equal("Чёрный кот выпрашивает пиццу.", result.Description);
+    }
+
+    [Fact]
     public async Task DescribeAsync_ReplacesLoneSurrogates()
     {
         using var chatClient = new RecordingChatClient(Reply("смайлик \uD83D сломан", ChatFinishReason.Stop));

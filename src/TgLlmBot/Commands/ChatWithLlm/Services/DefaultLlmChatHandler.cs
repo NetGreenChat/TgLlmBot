@@ -372,9 +372,16 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             .Skip(lastToolCallIndex + 1)
             .Where(static message => message.Role == ChatRole.Assistant)
             .Select(static message => message.Text));
+        // Рассуждения, которые сервер модели не отделил от ответа, в чат уходить не должны
+        var withoutReasoning = LeakedReasoning.Strip(finalText);
+        if (withoutReasoning.Length != finalText.Length)
+        {
+            Log.LeakedReasoningRemoved(_logger, finalText.Length - withoutReasoning.Length);
+        }
+
         // Служебную разметку истории (заголовок, строку реплая, разделитель) модель
         // воспроизводить не должна, но на всякий случай из начала ответа она вычищается
-        var answer = ChatTranscriptFormat.StripLeakedMarkup(finalText).Trim();
+        var answer = ChatTranscriptFormat.StripLeakedMarkup(withoutReasoning).Trim();
         return string.IsNullOrWhiteSpace(answer) ? _options.DefaultResponse : answer;
     }
 
@@ -1190,6 +1197,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "LLM answer in chat {ChatId} was cut off by the output token limit")]
         public static partial void ResponseTruncatedByLength(ILogger logger, long chatId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Removed {Length} characters of reasoning the model server left in the LLM answer")]
+        public static partial void LeakedReasoningRemoved(ILogger logger, int length);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Added {Count} earlier message(s) of reply thread {ThreadId} to the LLM context")]
         public static partial void ThreadMessagesAdded(ILogger logger, int count, int threadId);
