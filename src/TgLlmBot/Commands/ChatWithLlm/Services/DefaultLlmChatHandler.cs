@@ -279,7 +279,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             ChatResponse response;
             try
             {
-                response = await _chatClient.GetResponseAsync(messages, CreateChatOptions(), cancellationToken);
+                response = await _chatClient.GetResponseAsync(messages, CreateChatOptions(request.BanCjk), cancellationToken);
             }
             catch (ClientResultException ex) when (embedded.Count > 0 && IsRejectedRequest(ex))
             {
@@ -342,7 +342,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         return videos.Count > 0 && videos.Count < embedded.Count ? videos : embedded.ToList();
     }
 
-    private ChatOptions CreateChatOptions()
+    private ChatOptions CreateChatOptions(bool banCjk)
     {
         return new()
         {
@@ -350,7 +350,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             Tools = [.. _tools.GetTools(), _modelInfoTool],
             AllowMultipleToolCalls = true,
             ToolMode = new AutoChatToolMode(),
-            RawRepresentationFactory = static _ => LlmRawRequestFactory.CreateChatCompletionOptions()
+            RawRepresentationFactory = banCjk
+                ? static _ => LlmRawRequestFactory.CreateChatCompletionOptions(true)
+                : static _ => LlmRawRequestFactory.CreateChatCompletionOptions(false)
         };
     }
 
@@ -438,7 +440,51 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         // сервера модели
         var textBytes = MeasureTextBytes(RenderMessages(command, request, [], []));
         request.Embedded = await PrepareEmbeddedMediaAsync(own, reply, new(textBytes), cancellationToken);
+
+        // CJK в ответе запрещается, только когда ни сообщение, ни реплай, ни дополнительная просьба
+        // его не касаются: перевести на китайский или разобрать иероглифы бот по-прежнему может
+        if (_options.CjkGuard)
+        {
+            request.BanCjk = !CjkText.MayBeNeeded(CjkProbeTexts(message, own, reply, customPrompt));
+            if (!request.BanCjk)
+            {
+                Log.CjkAllowed(_logger, chatId);
+            }
+        }
+
         return request;
+    }
+
+    /// <summary>
+    ///     Тексты, по которым видно, может ли ответу понадобиться CJK: само сообщение с частями
+    ///     альбома, сообщение, на которое ответили, выделенная в нём цитата, описания их вложений
+    ///     и дополнительная просьба. История чата не в счёт: CJK в старых сообщениях не значит,
+    ///     что он нужен в этом ответе.
+    /// </summary>
+    private static IEnumerable<string?> CjkProbeTexts(
+        Message message,
+        MessageAttachments own,
+        MessageAttachments reply,
+        AppliedCustomPrompt customPrompt)
+    {
+        yield return message.Text;
+        yield return message.Caption;
+        yield return message.Quote?.Text;
+        yield return message.ReplyToMessage?.Text;
+        yield return message.ReplyToMessage?.Caption;
+        yield return own.Caption;
+        yield return reply.Caption;
+        yield return customPrompt.Prompt;
+        foreach (var part in own.Parts.Concat(reply.Parts))
+        {
+            yield return part.Text;
+            yield return part.Caption;
+        }
+
+        foreach (var attachment in own.Attachments.Concat(reply.Attachments))
+        {
+            yield return attachment.Media.ShortDescription;
+        }
     }
 
     /// <summary>
@@ -1099,6 +1145,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         ///     Вложения, подготовленные к показу модели медиа-частями.
         /// </summary>
         public List<EmbeddedMedia> Embedded { get; set; } = [];
+
+        /// <summary>
+        ///     Попросить сервер модели не пускать CJK-токены в ответ.
+        /// </summary>
+        public bool BanCjk { get; set; }
     }
 
     /// <summary>
@@ -1200,6 +1251,9 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Removed {Length} characters of reasoning the model server left in the LLM answer")]
         public static partial void LeakedReasoningRemoved(ILogger logger, int length);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "CJK is allowed in the LLM answer in chat {ChatId}: the request involves Chinese, Japanese or Korean")]
+        public static partial void CjkAllowed(ILogger logger, long chatId);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Added {Count} earlier message(s) of reply thread {ThreadId} to the LLM context")]
         public static partial void ThreadMessagesAdded(ILogger logger, int count, int threadId);

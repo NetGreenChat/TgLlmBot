@@ -416,7 +416,7 @@ public partial class Program
         builder.Services.AddHostedService<MediaRecognitionBackgroundService>();
         // LLM Chat
         builder.Services.AddModelInfoTool();
-        builder.Services.AddSingleton(new DefaultLlmChatHandlerOptions(config.Telegram.BotName, config.Llm.DefaultResponse));
+        builder.Services.AddSingleton(new DefaultLlmChatHandlerOptions(config.Telegram.BotName, config.Llm.DefaultResponse, config.Llm.CjkGuard));
         builder.Services.AddSingleton<LlmResponseDelivery>();
         builder.Services.AddSingleton<ILlmChatHandler, DefaultLlmChatHandler>();
         // DataAccess

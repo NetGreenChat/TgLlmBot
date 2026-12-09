@@ -498,6 +498,104 @@ public class DefaultLlmChatHandlerTests
                 : x.GetProperty("content").GetRawText()));
     }
 
+    [Fact]
+    public async Task CjkGuard_PlainRequest_AsksServerToBanCjkInTheAnswer()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Это карикатура на оргструктуры"), cjkGuard: true);
+        var current = setup.AddMessage(10, Ivan, "Альфа, что тут?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal("ban", CjkArgument(Assert.Single(setup.Llm.Requests)));
+    }
+
+    [Theory]
+    [InlineData("Альфа, переведи на китайский: «Доброе утро»")]
+    [InlineData("Альфа, как по-японски «спасибо»?")]
+    [InlineData("Альфа, что значит 塞翁失马?")]
+    [InlineData("Альфа, перепиши иероглифы с картинки")]
+    public async Task CjkGuard_RequestInvolvingCjk_LeavesCjkAllowed(string text)
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("早上好"), cjkGuard: true);
+        var current = setup.AddMessage(10, Ivan, text, 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Null(CjkArgument(Assert.Single(setup.Llm.Requests)));
+    }
+
+    [Fact]
+    public async Task CjkGuard_ReplyToChineseText_LeavesCjkAllowed()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("«Я сегодня устал»"), cjkGuard: true);
+        var replied = setup.AddMessage(9, Maria, "我今天很累", -2);
+        var current = setup.AddMessage(10, Ivan, "Альфа, переведи", 0, replyTo: 9);
+
+        await setup.RunAsync(current, Ivan, replyTo: replied);
+
+        Assert.Null(CjkArgument(Assert.Single(setup.Llm.Requests)));
+    }
+
+    [Fact]
+    public async Task CjkGuard_PersonalPromptAskingForJapanese_LeavesCjkAllowed()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("こんにちは"), cjkGuard: true);
+        setup.Prompts.UserPrompt = "Отвечай мне по-японски";
+        var current = setup.AddMessage(10, Ivan, "Альфа, привет", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Null(CjkArgument(Assert.Single(setup.Llm.Requests)));
+    }
+
+    [Fact]
+    public async Task CjkGuard_RequestWithAttachedPicture_KeepsBanInMultimodalRequest()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("На картинке кот"), cjkGuard: true);
+        var current = setup.AddMessage(10, Ivan, null, 0, media: Media(DbMediaKind.Photo, "p1"));
+        current.Caption = "Альфа, что тут?";
+        setup.Preparer.Prepared["p1"] = PreparedMedia.Image([1, 2, 3], "image/png");
+
+        await setup.RunAsync(current, Ivan);
+
+        var request = Assert.Single(setup.Llm.Requests);
+        Assert.Contains("image_url", request, StringComparison.Ordinal);
+        Assert.Equal("ban", CjkArgument(request));
+    }
+
+    [Fact]
+    public async Task CjkGuard_BanStaysInEveryToolCallRound()
+    {
+        using var setup = new Setup(static (index, _) => index == 0
+            ? FakeLlmServer.ToolCallResponse("get_model_info")
+            : FakeLlmServer.TextResponse("Я работаю на тестовой модели"), cjkGuard: true);
+        var current = setup.AddMessage(10, Ivan, "Альфа, на какой ты модели?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        Assert.All(setup.Llm.Requests, static request => Assert.Equal("ban", CjkArgument(request)));
+    }
+
+    [Fact]
+    public async Task CjkGuardOff_SendsNoBan()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Ответ"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, что тут?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.DoesNotContain("vllm_xargs", Assert.Single(setup.Llm.Requests), StringComparison.Ordinal);
+    }
+
+    private static string? CjkArgument(string requestJson)
+    {
+        using var document = JsonDocument.Parse(requestJson);
+        return document.RootElement.TryGetProperty("vllm_xargs", out var xargs) && xargs.TryGetProperty("cjk", out var cjk)
+            ? cjk.GetString()
+            : null;
+    }
+
     private sealed class Setup : IDisposable
     {
         private readonly MultimodalChatClient _multimodal;
@@ -507,11 +605,13 @@ public class DefaultLlmChatHandlerTests
         /// <param name="networkTimeout">Таймаут одного HTTP-запроса к модели.</param>
         /// <param name="retryPolicy">Политика повторов клиента модели; по умолчанию без повторов.</param>
         /// <param name="modelInfoTool">Инструмент <c>get_model_info</c>.</param>
+        /// <param name="cjkGuard">Просить сервер модели не пускать CJK-токены в ответ.</param>
         public Setup(
             Func<int, string, HttpResponseMessage?> respond,
             TimeSpan? networkTimeout = null,
             PipelinePolicy? retryPolicy = null,
-            AIFunction? modelInfoTool = null)
+            AIFunction? modelInfoTool = null,
+            bool cjkGuard = false)
         {
             Llm = new(respond);
             _multimodal = new(Llm.CreateClient(networkTimeout, retryPolicy).GetChatClient(FakeLlmServer.Model).AsIChatClient(), false);
@@ -534,14 +634,14 @@ public class DefaultLlmChatHandlerTests
                 Video = true
             });
             Handler = new(
-                new("Альфа", "Не удалось получить ответ"),
+                new("Альфа", "Не удалось получить ответ", cjkGuard),
                 new FixedTimeProvider(Now),
                 pipeline,
                 capabilities,
                 modelInfoTool ?? AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
                 Preparer,
                 new FakeGroupTracker(),
-                new FakeSystemPrompts(),
+                Prompts,
                 Storage,
                 new FakeTools(),
                 Typing,
@@ -561,6 +661,8 @@ public class DefaultLlmChatHandlerTests
         public FakePreparer Preparer { get; } = new();
 
         public FakeTyping Typing { get; } = new();
+
+        public FakeSystemPrompts Prompts { get; } = new();
 
         public DefaultLlmChatHandler Handler { get; }
 
