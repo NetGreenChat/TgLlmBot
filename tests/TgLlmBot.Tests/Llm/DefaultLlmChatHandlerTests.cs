@@ -290,6 +290,20 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task ReasoningLeftInAnswer_IsNotSentToChat()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Reviewing the attached animated sticker before responding.</think:opensource>А, так это лисёнок!"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, кто на стикере?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        var sent = Assert.Single(setup.Telegram.Sent);
+        Assert.StartsWith("А, так это лисёнок", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Reviewing", sent.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("think", sent.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Request_HasStableSystemPromptAndTimeAtTheEnd()
     {
         using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Привет"));

@@ -1,8 +1,11 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Types;
+using Telegram.Bot.Types.Enums;
 
 namespace TgLlmBot.Services.Telegram.RequestHandler;
 
@@ -15,6 +18,13 @@ namespace TgLlmBot.Services.Telegram.RequestHandler;
 ///         В Telegram.Bot 22 приём апдейтов включает сама подписка на <see cref="TelegramBotClient.OnMessage" />
 ///         или <see cref="TelegramBotClient.OnUpdate" />, а выключает - отписка от обоих: тогда клиент отменяет
 ///         свой цикл <c>getUpdates</c>, в том числе запрос, который уже висит в long polling.
+///     </para>
+///     <para>
+///         Поэтому подписка на апдейты одна - на <see cref="TelegramBotClient.OnUpdate" />, а сообщения
+///         к обработчику направляет <see cref="DispatchUpdateAsync" />. Пока подписок было две, цикл приёма
+///         запускался уже первой из них: если первый <c>getUpdates</c> успевал вернуться до второй,
+///         сообщение уходило в обработчик прочих апдейтов, отбрасывалось там, и Telegram считал его
+///         доставленным.
 ///     </para>
 ///     <para>
 ///         Остановка должна быть быстрой и не ждать, пока очереди дочитаются. Поэтому приём выключается
@@ -70,11 +80,10 @@ public sealed partial class TelegramUpdatesReceiver : IDisposable
             }
 
             _isStarted = true;
-            // Обработчик ошибок - первым: подписка на сообщения сразу запускает цикл приёма,
+            // Обработчик ошибок - первым: подписка на апдейты сразу запускает цикл приёма,
             // и ошибка первого же getUpdates без него ушла бы в Trace
             _bot.OnError += _handler.OnErrorAsync;
-            _bot.OnUpdate += _handler.OnUpdateAsync;
-            _bot.OnMessage += _handler.OnMessageAsync;
+            _bot.OnUpdate += OnUpdateAsync;
         }
 
         Log.ReceivingStarted(_logger);
@@ -95,12 +104,38 @@ public sealed partial class TelegramUpdatesReceiver : IDisposable
             }
 
             _isStopped = true;
-            _bot.OnMessage -= _handler.OnMessageAsync;
-            _bot.OnUpdate -= _handler.OnUpdateAsync;
+            _bot.OnUpdate -= OnUpdateAsync;
             _bot.OnError -= _handler.OnErrorAsync;
         }
 
         Log.ReceivingStopped(_logger);
+    }
+
+    /// <summary>
+    ///     Передаёт апдейт обработчику так же, как Telegram.Bot разводит его по своим событиям:
+    ///     сообщение (новое, правка, пост канала, бизнес-сообщение) - в
+    ///     <see cref="ITelegramRequestHandler.OnMessageAsync" /> с видом апдейта, остальное - в
+    ///     <see cref="ITelegramRequestHandler.OnUpdateAsync" />.
+    /// </summary>
+    public static Task DispatchUpdateAsync(ITelegramRequestHandler handler, Update update)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        ArgumentNullException.ThrowIfNull(update);
+        return update switch
+        {
+            { Message: { } message } => handler.OnMessageAsync(message, UpdateType.Message),
+            { EditedMessage: { } message } => handler.OnMessageAsync(message, UpdateType.EditedMessage),
+            { ChannelPost: { } message } => handler.OnMessageAsync(message, UpdateType.ChannelPost),
+            { EditedChannelPost: { } message } => handler.OnMessageAsync(message, UpdateType.EditedChannelPost),
+            { BusinessMessage: { } message } => handler.OnMessageAsync(message, UpdateType.BusinessMessage),
+            { EditedBusinessMessage: { } message } => handler.OnMessageAsync(message, UpdateType.EditedBusinessMessage),
+            _ => handler.OnUpdateAsync(update)
+        };
+    }
+
+    private Task OnUpdateAsync(Update update)
+    {
+        return DispatchUpdateAsync(_handler, update);
     }
 
     private static partial class Log

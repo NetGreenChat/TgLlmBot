@@ -155,9 +155,17 @@ public partial class DefaultMediaDescriber : IMediaDescriber
         try
         {
             var response = await _chatClient.GetResponseAsync(context, chatOptions, cancellationToken);
+            // Рассуждения, которые сервер модели не отделил от ответа, - не описание вложения
+            var responseText = response.Text;
+            var withoutReasoning = LeakedReasoning.Strip(responseText);
+            if (withoutReasoning.Length != responseText.Length)
+            {
+                Log.LeakedReasoningRemoved(_logger, request.Media.PayloadBytes, request.Media.Kind, responseText.Length - withoutReasoning.Length);
+            }
+
             // Одиночную половину суррогатной пары (модель вполне может прислать её escape-ом в JSON)
             // не примет ни Npgsql, ни часть клиентов Telegram
-            var description = SurrogatePairSanitizer.SanitizeInvalidUtf16(response.Text).Trim();
+            var description = SurrogatePairSanitizer.SanitizeInvalidUtf16(withoutReasoning).Trim();
             if (string.IsNullOrEmpty(description))
             {
                 Log.EmptyMediaDescription(_logger, request.Media.PayloadBytes, request.Media.Kind);
@@ -314,6 +322,9 @@ public partial class DefaultMediaDescriber : IMediaDescriber
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Model returned an empty description for {PayloadKind} of {PayloadBytes} bytes")]
         public static partial void EmptyMediaDescription(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Removed {Length} characters of reasoning the model server left in the description of {PayloadKind} of {PayloadBytes} bytes")]
+        public static partial void LeakedReasoningRemoved(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind, int length);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Description of {PayloadKind} of {PayloadBytes} bytes was cut off by the token limit at {DescriptionLength} characters")]
         public static partial void MediaDescriptionTruncated(ILogger logger, int payloadBytes, PreparedMediaKind payloadKind, int descriptionLength);
