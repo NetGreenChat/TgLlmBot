@@ -45,4 +45,18 @@ public class LlmChatSystemPromptTests
         // Медиа-части в истории
         Assert.Contains("и в новом сообщении, и в истории - в строке написано «это медиа-часть N этого запроса»", prompt, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Build_TellsToAddressMembersByNameAndNotByWhatTheNicknameSuggests()
+    {
+        var prompt = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities, AppliedCustomPrompt.None, "Roman Bukin (@vanbukin)");
+
+        // Создатель подписан так же, как в заголовках его сообщений: по голому «vanbukin» модель
+        // имени не знала и выдумывала его из ника
+        Assert.Contains("создатель - Roman Bukin (@vanbukin).", prompt, StringComparison.Ordinal);
+        Assert.Contains("дальше автор: его имя в Telegram и в скобках ник (username)", prompt, StringComparison.Ordinal);
+        Assert.Contains("Ник (username в скобках) - это не имя", prompt, StringComparison.Ordinal);
+        Assert.Contains("по нику @vanbukin нельзя заключить, что человека зовут Ваня", prompt, StringComparison.Ordinal);
+        Assert.Contains("обращайся по нику ровно так, как он написан", prompt, StringComparison.Ordinal);
+    }
 }
