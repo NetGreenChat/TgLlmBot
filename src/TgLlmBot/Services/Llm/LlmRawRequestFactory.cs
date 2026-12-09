@@ -21,12 +21,20 @@ public static class LlmRawRequestFactory
     ///     есть вложения, он вызывает эту фабрику и накладывает свои патчи поверх её результата, так что
     ///     патчи отсюда действуют и на запросы с вложениями.
     /// </remarks>
-    public static ChatCompletionOptions CreateChatCompletionOptions()
+    /// <param name="banCjk">
+    ///     Попросить сервер модели не пускать в ответ CJK-токены: <c>"vllm_xargs": {"cjk": "ban"}</c>.
+    ///     Понимает это только vLLM с логит-процессором <c>cjk_guard</c>, см. <see cref="CjkText" />.
+    /// </param>
+    public static ChatCompletionOptions CreateChatCompletionOptions(bool banCjk)
     {
         var options = new ChatCompletionOptions();
+        if (banCjk)
+        {
 #pragma warning disable SCME0001 // JsonPatch is for evaluation purposes only and is subject to change
-        // options.Patch.Set("$.chat_template_kwargs.enable_thinking"u8, true);
+            options.Patch.Set("$.vllm_xargs.cjk"u8, "ban");
 #pragma warning restore SCME0001
+        }
+
         return options;
     }
 }

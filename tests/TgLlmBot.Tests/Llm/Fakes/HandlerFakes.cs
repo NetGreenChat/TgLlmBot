@@ -58,6 +58,11 @@ internal sealed class FakeLimits : ILlmLimitsService
 
 internal sealed class FakeSystemPrompts : ISystemPromptService
 {
+    /// <summary>
+    ///     Дополнительная просьба любого участника в любом чате; без неё просьб нет.
+    /// </summary>
+    public string? UserPrompt { get; set; }
+
     public Task SetChatPromptAsync(long chatId, string? systemPrompt, CancellationToken cancellationToken)
     {
         return Task.CompletedTask;
@@ -85,7 +90,7 @@ internal sealed class FakeSystemPrompts : ISystemPromptService
 
     public Task<Result<string>> GetUserChatPromptAsync(long chatId, long userId, CancellationToken cancellationToken)
     {
-        return Task.FromResult(Result<string>.Fail());
+        return Task.FromResult(UserPrompt is null ? Result<string>.Fail() : Result<string>.Success(UserPrompt));
     }
 }
 

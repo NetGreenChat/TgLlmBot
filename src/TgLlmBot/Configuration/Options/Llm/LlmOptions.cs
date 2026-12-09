@@ -40,4 +40,12 @@ public class LlmOptions
     ///     (<c>GET {Endpoint}/key</c>, как у OpenRouter). По умолчанию выключено.
     /// </summary>
     public bool IsPaid { get; set; }
+
+    /// <summary>
+    ///     Сервер модели - vLLM с логит-процессором <c>cjk_guard</c>: бот просит его не пускать
+    ///     китайские, японские и корейские токены в ответы, где этих языков никто не просил
+    ///     (<c>"vllm_xargs": {"cjk": "ban"}</c>). Против вставок вроде «org chart六大 компаний».
+    ///     По умолчанию выключено: другие OpenAI-совместимые API такого поля не знают.
+    /// </summary>
+    public bool CjkGuard { get; set; }
 }

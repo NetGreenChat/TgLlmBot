@@ -11,7 +11,8 @@ public class LlmConfiguration
         string model,
         string defaultResponse,
         LlmCapabilitiesConfiguration capabilities,
-        bool isPaid)
+        bool isPaid,
+        bool cjkGuard)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(capabilities);
@@ -36,6 +37,7 @@ public class LlmConfiguration
         DefaultResponse = defaultResponse;
         Capabilities = capabilities;
         IsPaid = isPaid;
+        CjkGuard = cjkGuard;
     }
 
     public Uri Endpoint { get; }
@@ -54,6 +56,11 @@ public class LlmConfiguration
     /// </summary>
     public bool IsPaid { get; }
 
+    /// <summary>
+    ///     Сервер модели понимает просьбу не пускать CJK-токены в ответ (vLLM с логит-процессором <c>cjk_guard</c>).
+    /// </summary>
+    public bool CjkGuard { get; }
+
     public static LlmConfiguration Convert(LlmOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -69,6 +76,7 @@ public class LlmConfiguration
             options.Model,
             options.DefaultResponse,
             capabilities,
-            options.IsPaid);
+            options.IsPaid,
+            options.CjkGuard);
     }
 }
