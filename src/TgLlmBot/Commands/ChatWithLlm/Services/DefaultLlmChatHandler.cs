@@ -8,10 +8,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot.Types;
-using TgLlmBot.Commands.Model;
 using TgLlmBot.Configuration.TypedConfiguration.Llm;
 using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Services.DataAccess.Limits;
@@ -19,7 +17,6 @@ using TgLlmBot.Services.DataAccess.SystemPrompts;
 using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Multimodal;
-using TgLlmBot.Services.Mcp.Tools;
 using TgLlmBot.Services.Media;
 using TgLlmBot.Services.Telegram.TypingStatus;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
@@ -85,13 +82,11 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     private readonly ILlmLimitsService _limits;
     private readonly ILogger<DefaultLlmChatHandler> _logger;
     private readonly IMediaGroupTracker _mediaGroupTracker;
-    private readonly AIFunction _modelInfoTool;
     private readonly DefaultLlmChatHandlerOptions _options;
     private readonly IMediaPreparer _preparer;
     private readonly ITelegramMessageStorage _storage;
     private readonly ISystemPromptService _systemPrompt;
     private readonly TimeProvider _timeProvider;
-    private readonly IMcpToolsProvider _tools;
     private readonly ITypingStatusService _typingStatusService;
 
     public DefaultLlmChatHandler(
@@ -99,13 +94,10 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         TimeProvider timeProvider,
         IChatClient chatClient,
         LlmCapabilitiesConfiguration capabilities,
-        [FromKeyedServices(ModelInfoFormatter.ToolServiceKey)]
-        AIFunction modelInfoTool,
         IMediaPreparer preparer,
         IMediaGroupTracker mediaGroupTracker,
         ISystemPromptService systemPrompt,
         ITelegramMessageStorage storage,
-        IMcpToolsProvider tools,
         ITypingStatusService typingStatusService,
         ILlmLimitsService limits,
         LlmResponseDelivery delivery,
@@ -115,12 +107,10 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(chatClient);
         ArgumentNullException.ThrowIfNull(capabilities);
-        ArgumentNullException.ThrowIfNull(modelInfoTool);
         ArgumentNullException.ThrowIfNull(preparer);
         ArgumentNullException.ThrowIfNull(mediaGroupTracker);
         ArgumentNullException.ThrowIfNull(systemPrompt);
         ArgumentNullException.ThrowIfNull(storage);
-        ArgumentNullException.ThrowIfNull(tools);
         ArgumentNullException.ThrowIfNull(typingStatusService);
         ArgumentNullException.ThrowIfNull(limits);
         ArgumentNullException.ThrowIfNull(delivery);
@@ -129,12 +119,10 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         _timeProvider = timeProvider;
         _chatClient = chatClient;
         _capabilities = capabilities;
-        _modelInfoTool = modelInfoTool;
         _preparer = preparer;
         _mediaGroupTracker = mediaGroupTracker;
         _systemPrompt = systemPrompt;
         _storage = storage;
-        _tools = tools;
         _typingStatusService = typingStatusService;
         _limits = limits;
         _delivery = delivery;
@@ -342,14 +330,13 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         return videos.Count > 0 && videos.Count < embedded.Count ? videos : embedded.ToList();
     }
 
-    private ChatOptions CreateChatOptions(bool banCjk)
+    /// <summary>
+    ///     Опции запроса. Инструменты к нему подключает сам клиент модели (см. <see cref="LlmChatPipeline" />).
+    /// </summary>
+    private static ChatOptions CreateChatOptions(bool banCjk)
     {
         return new()
         {
-            ConversationId = Guid.NewGuid().ToString("N"),
-            Tools = [.. _tools.GetTools(), _modelInfoTool],
-            AllowMultipleToolCalls = true,
-            ToolMode = new AutoChatToolMode(),
             RawRepresentationFactory = banCjk
                 ? static _ => LlmRawRequestFactory.CreateChatCompletionOptions(true)
                 : static _ => LlmRawRequestFactory.CreateChatCompletionOptions(false)

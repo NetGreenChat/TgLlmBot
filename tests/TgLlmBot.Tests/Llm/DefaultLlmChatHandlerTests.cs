@@ -606,21 +606,24 @@ public class DefaultLlmChatHandlerTests
         /// <param name="retryPolicy">Политика повторов клиента модели; по умолчанию без повторов.</param>
         /// <param name="modelInfoTool">Инструмент <c>get_model_info</c>.</param>
         /// <param name="cjkGuard">Просить сервер модели не пускать CJK-токены в ответ.</param>
+        /// <param name="extraTools">Инструменты помимо <c>get_model_info</c>.</param>
         public Setup(
             Func<int, string, HttpResponseMessage?> respond,
             TimeSpan? networkTimeout = null,
             PipelinePolicy? retryPolicy = null,
             AIFunction? modelInfoTool = null,
-            bool cjkGuard = false)
+            bool cjkGuard = false,
+            IEnumerable<AITool>? extraTools = null)
         {
             Llm = new(respond);
             _multimodal = new(Llm.CreateClient(networkTimeout, retryPolicy).GetChatClient(FakeLlmServer.Model).AsIChatClient(), false);
-            // Как в Program.cs: вызовы инструментов идут через LlmToolInvoker
-            var toolInvoker = new LlmToolInvoker(TimeSpan.FromSeconds(30), NullLogger<LlmToolInvoker>.Instance);
-            _pipeline = _multimodal
-                .AsBuilder()
-                .UseFunctionInvocation(configure: functionInvocation => functionInvocation.FunctionInvoker = toolInvoker.InvokeAsync)
-                .Build();
+            // Тот же tool-loop, что собирает Program.cs
+            var tools = new List<AITool>
+            {
+                modelInfoTool ?? AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель")
+            };
+            tools.AddRange(extraTools ?? []);
+            _pipeline = LlmChatPipeline.Create(_multimodal, () => tools, NullLoggerFactory.Instance);
             var pipeline = _pipeline;
             var delivery = new LlmResponseDelivery(
                 Telegram.CreateClient(),
@@ -638,12 +641,10 @@ public class DefaultLlmChatHandlerTests
                 new FixedTimeProvider(Now),
                 pipeline,
                 capabilities,
-                modelInfoTool ?? AIFunctionFactory.Create(static () => "{}", "get_model_info", "Модель"),
                 Preparer,
                 new FakeGroupTracker(),
                 Prompts,
                 Storage,
-                new FakeTools(),
                 Typing,
                 Limits,
                 delivery,
