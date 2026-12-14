@@ -588,6 +588,65 @@ public class DefaultLlmChatHandlerTests
         Assert.DoesNotContain("vllm_xargs", Assert.Single(setup.Llm.Requests), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task ToolLoopLimit_ChatGetsAnswerInsteadOfRawToolCall()
+    {
+        // Прод, 14.12: модель восемь раундов подряд перебирает хэши через web_fetch_exa. На девятом
+        // запросе инструментов уже нет, и сервер модели вызов не разбирает. Пока модель не знает,
+        // что инструменты кончились, она пишет очередной вызов разметкой Hy4 - и та уходила в чат.
+        // Зная это, модель отвечает, но бывает, что потом закрывает ответ тегом рассуждений и всё
+        // равно начинает вызов: его обрывает стоп-последовательность - фейк режет вывод, как vLLM
+        const string answer = "Перебрал восемь вариантов, хэша на AA не нашёл.";
+        const string rawToolCall =
+            "<tool_calls:opensource><tool_call:opensource>web_fetch_exa<arg_key:opensource>urls</arg_key:opensource>"
+            + "<arg_value:opensource>[\"https://api.hashify.net/hash/sha256/hex?value=klod98-601\"]</arg_value:opensource>"
+            + "</tool_call:opensource></tool_calls:opensource>";
+        var fetch = AIFunctionFactory.Create(static (string[] urls) => "{\"Digest\":\"ab12\"}", "web_fetch_exa", "Загрузить страницы");
+        using var setup = new Setup(
+            static (_, body) => HasTools(body)
+                ? FakeLlmServer.ToolCallResponse("web_fetch_exa", """{"urls":["https://api.hashify.net/hash/sha256/hex?value=1"]}""")
+                : FakeLlmServer.TextResponse(CutAtStop(body, body.Contains(LlmChatPipeline.ToolsWithdrawnNotice, StringComparison.Ordinal)
+                    ? answer + "</think:opensource>" + rawToolCall
+                    : rawToolCall)),
+            extraTools: [fetch]);
+        var current = setup.AddMessage(10, Ivan, "Альфа, напиши стих, чтобы sha256 заканчивался на AA", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal(LlmChatPipeline.MaxToolIterations + 1, setup.Llm.Requests.Count);
+        Assert.Equal(answer, Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    /// <summary>
+    ///     Вывод модели так, как его отдаст сервер со стоп-последовательностями запроса: до первой из них.
+    /// </summary>
+    private static string CutAtStop(string requestJson, string output)
+    {
+        using var document = JsonDocument.Parse(requestJson);
+        if (!document.RootElement.TryGetProperty("stop", out var stop))
+        {
+            return output;
+        }
+
+        var cut = output.Length;
+        foreach (var sequence in stop.EnumerateArray())
+        {
+            var index = output.IndexOf(sequence.GetString()!, StringComparison.Ordinal);
+            if (index >= 0 && index < cut)
+            {
+                cut = index;
+            }
+        }
+
+        return output[..cut];
+    }
+
+    private static bool HasTools(string requestJson)
+    {
+        using var document = JsonDocument.Parse(requestJson);
+        return document.RootElement.TryGetProperty("tools", out var tools) && tools.GetArrayLength() > 0;
+    }
+
     private static string? CjkArgument(string requestJson)
     {
         using var document = JsonDocument.Parse(requestJson);
