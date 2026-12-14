@@ -105,17 +105,6 @@ public partial class Program
     /// </summary>
     private static readonly TimeSpan LlmRetryDelay = TimeSpan.FromSeconds(2);
 
-    /// <summary>
-    ///     Сколько раундов модель может вызывать инструменты в одном запросе. На последнем
-    ///     инструменты у неё забираются, и она обязана ответить текстом.
-    /// </summary>
-    private const int LlmMaxToolIterations = 8;
-
-    /// <summary>
-    ///     Таймаут одного вызова инструмента (MCP-сервера или встроенного).
-    /// </summary>
-    private static readonly TimeSpan LlmToolCallTimeout = TimeSpan.FromSeconds(60);
-
     [SuppressMessage("ReSharper", "ConvertToUsingDeclaration")]
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public static async Task<int> Main(string[] args)
@@ -333,6 +322,8 @@ public partial class Program
         {
             var chatClient = resolver.GetRequiredService<ChatClient>();
             var loggerFactory = resolver.GetRequiredService<ILoggerFactory>();
+            var mcpTools = resolver.GetRequiredService<IMcpToolsProvider>();
+            var modelInfoTool = resolver.GetRequiredKeyedService<AIFunction>(ModelInfoFormatter.ToolServiceKey);
             // Мультимодальный клиент обязан стоять ниже FunctionInvokingChatClient: тот на каждом
             // раунде tool-loop'а дополняет список сообщений, и подменять тело запроса нужно по
             // актуальному списку, а не по тому, с которого начали
@@ -340,15 +331,10 @@ public partial class Program
                 .AsBuilder()
                 .UseLogging(loggerFactory)
                 .Build();
-            var toolInvoker = new LlmToolInvoker(LlmToolCallTimeout, loggerFactory.CreateLogger<LlmToolInvoker>());
-            return new MultimodalChatClient(logging, disableThinking: false)
-                .AsBuilder()
-                .UseFunctionInvocation(loggerFactory, functionInvocation =>
-                {
-                    functionInvocation.MaximumIterationsPerRequest = LlmMaxToolIterations;
-                    functionInvocation.FunctionInvoker = toolInvoker.InvokeAsync;
-                })
-                .Build();
+            return LlmChatPipeline.Create(
+                new MultimodalChatClient(logging, disableThinking: false),
+                () => [.. mcpTools.GetTools(), modelInfoTool],
+                loggerFactory);
         });
         // LLM - Media (тот же инстанс модели, но без инструментов: компактные описания вложений
         // для истории чата готовятся в фоне, отдельным клиентом с запасом по таймауту)

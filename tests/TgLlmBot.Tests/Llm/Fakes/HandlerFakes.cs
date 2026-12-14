@@ -1,10 +1,8 @@
 using System.Reflection;
-using ModelContextProtocol.Client;
 using TgLlmBot.DataAccess.Models;
 using TgLlmBot.Models;
 using TgLlmBot.Services.DataAccess.Limits;
 using TgLlmBot.Services.DataAccess.SystemPrompts;
-using TgLlmBot.Services.Mcp.Tools;
 using TgLlmBot.Services.Media;
 using TgLlmBot.Services.Telegram.TypingStatus;
 
@@ -91,14 +89,6 @@ internal sealed class FakeSystemPrompts : ISystemPromptService
     public Task<Result<string>> GetUserChatPromptAsync(long chatId, long userId, CancellationToken cancellationToken)
     {
         return Task.FromResult(UserPrompt is null ? Result<string>.Fail() : Result<string>.Success(UserPrompt));
-    }
-}
-
-internal sealed class FakeTools : IMcpToolsProvider
-{
-    public IReadOnlyCollection<McpClientTool> GetTools()
-    {
-        return [];
     }
 }
 

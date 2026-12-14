@@ -131,8 +131,8 @@ public class MultimodalChatClientTests
         ]);
         var toolResult = new ChatMessage(ChatRole.Tool,
         [
-            new FunctionResultContent("call_1", LlmToolInvoker.NormalizeResult(new TextContent(ToolResultJson))),
-            new FunctionResultContent("call_2", LlmToolInvoker.NormalizeResult(JsonSerializer.SerializeToElement(new
+            new FunctionResultContent("call_1", LlmToolInvoker.ToText(new TextContent(ToolResultJson))),
+            new FunctionResultContent("call_2", LlmToolInvoker.ToText(JsonSerializer.SerializeToElement(new
             {
                 provider = "http://llm.test",
                 model = "test-model"
@@ -179,17 +179,10 @@ public class MultimodalChatClientTests
             static (string city) => new TextContent(ToolResultJson),
             "get_weather",
             "Погода в городе");
-        var invoker = new LlmToolInvoker(TimeSpan.FromSeconds(10), NullLogger<LlmToolInvoker>.Instance);
         using var multimodal = new MultimodalChatClient(server.CreateChatClient(), false);
-        using var pipeline = multimodal
-            .AsBuilder()
-            .UseFunctionInvocation(configure: x => x.FunctionInvoker = invoker.InvokeAsync)
-            .Build();
+        using var pipeline = LlmChatPipeline.Create(multimodal, () => [weather], NullLoggerFactory.Instance);
 
-        var response = await pipeline.GetResponseAsync(MessagesWithImage(), new ChatOptions
-        {
-            Tools = [weather]
-        }, TestContext.Current.CancellationToken);
+        var response = await pipeline.GetResponseAsync(MessagesWithImage(), new ChatOptions(), TestContext.Current.CancellationToken);
 
         Assert.Equal("Москва, снег", response.Messages[^1].Text);
         Assert.Equal(2, server.Requests.Count);
@@ -198,6 +191,32 @@ public class MultimodalChatClientTests
         Assert.Equal(["user", "assistant", "tool"], messages.EnumerateArray().Select(static x => x.GetProperty("role").GetString()));
         Assert.Equal("image_url", messages[0].GetProperty("content")[0].GetProperty("type").GetString());
         Assert.Equal(ToolResultJson, messages[2].GetProperty("content").GetString());
+    }
+
+    [Fact]
+    public async Task FunctionInvocation_LastRoundKeepsMediaNoticeAndStop()
+    {
+        // Модель вызывает инструмент, пока он есть в запросе: последний раунд уходит без него
+        using var server = new FakeLlmServer(static (_, body) => body.Contains("\"tools\"", StringComparison.Ordinal)
+            ? ToolCallResponse()
+            : FakeLlmServer.TextResponse("Москва, снег"));
+        var weather = AIFunctionFactory.Create(
+            static (string city) => new TextContent(ToolResultJson),
+            "get_weather",
+            "Погода в городе");
+        using var multimodal = new MultimodalChatClient(server.CreateChatClient(), false);
+        using var pipeline = LlmChatPipeline.Create(multimodal, () => [weather], NullLoggerFactory.Instance);
+
+        await pipeline.GetResponseAsync(MessagesWithImage(), new ChatOptions(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(LlmChatPipeline.MaxToolIterations + 1, server.Requests.Count);
+        using var last = JsonDocument.Parse(server.Requests[^1]);
+        var root = last.RootElement;
+        Assert.False(root.TryGetProperty("tools", out _));
+        Assert.Equal([LlmChatPipeline.ToolCallMarkupStart], root.GetProperty("stop").EnumerateArray().Select(static x => x.GetString()));
+        var messages = root.GetProperty("messages");
+        Assert.Equal("image_url", messages[0].GetProperty("content")[0].GetProperty("type").GetString());
+        Assert.EndsWith(LlmChatPipeline.ToolsWithdrawnNotice, messages[messages.GetArrayLength() - 1].GetProperty("content").GetString(), StringComparison.Ordinal);
     }
 
     private static ChatMessage[] MessagesWithImage()

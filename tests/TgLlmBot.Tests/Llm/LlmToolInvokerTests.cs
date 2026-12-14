@@ -9,18 +9,18 @@ namespace TgLlmBot.Tests.Llm;
 public class LlmToolInvokerTests
 {
     [Fact]
-    public void NormalizeResult_TurnsMcpTextIntoPlainString()
+    public void ToText_TurnsMcpTextIntoPlainString()
     {
-        Assert.Equal("{\"a\":1}", LlmToolInvoker.NormalizeResult(new TextContent("{\"a\":1}")));
+        Assert.Equal("{\"a\":1}", LlmToolInvoker.ToText(new TextContent("{\"a\":1}")));
         Assert.Equal(
             "первый" + Environment.NewLine + "второй",
-            LlmToolInvoker.NormalizeResult(new AIContent[] { new TextContent("первый"), new TextContent("второй") }));
-        Assert.Equal("строка", LlmToolInvoker.NormalizeResult("строка"));
-        Assert.Null(LlmToolInvoker.NormalizeResult(null));
+            LlmToolInvoker.ToText(new AIContent[] { new TextContent("первый"), new TextContent("второй") }));
+        Assert.Equal("строка", LlmToolInvoker.ToText("строка"));
+        Assert.Null(LlmToolInvoker.ToText(null));
     }
 
     [Fact]
-    public void NormalizeResult_CompactsJson()
+    public void ToText_CompactsJson()
     {
         var element = JsonSerializer.SerializeToElement(new
         {
@@ -31,18 +31,28 @@ public class LlmToolInvokerTests
             }
         }, AIJsonUtilities.DefaultOptions);
 
-        Assert.Equal("{\"provider\":\"Провайдер\",\"capabilities\":{\"image\":true}}", LlmToolInvoker.NormalizeResult(element));
-        Assert.Equal("текст", LlmToolInvoker.NormalizeResult(JsonSerializer.SerializeToElement("текст")));
+        Assert.Equal("{\"provider\":\"Провайдер\",\"capabilities\":{\"image\":true}}", LlmToolInvoker.ToText(element));
+        Assert.Equal("текст", LlmToolInvoker.ToText(JsonSerializer.SerializeToElement("текст")));
     }
 
     [Fact]
-    public void NormalizeResult_KeepsNonTextContentAsIs()
+    public void ToText_WritesNonTextContentAsCompactJson()
     {
+        // Коннектор OpenAI записал бы такой результат JSON-ом сам - только с отступами
         var image = new DataContent(new byte[] { 1, 2, 3 }, "image/png");
         AIContent[] mixed = [new TextContent("подпись"), image];
 
-        Assert.Same(image, LlmToolInvoker.NormalizeResult(image));
-        Assert.Same(mixed, LlmToolInvoker.NormalizeResult(mixed));
+        var imageText = Assert.IsType<string>(LlmToolInvoker.ToText(image));
+        var mixedText = Assert.IsType<string>(LlmToolInvoker.ToText(mixed));
+
+        using var imageJson = JsonDocument.Parse(imageText);
+        Assert.Equal("data:image/png;base64,AQID", imageJson.RootElement.GetProperty("uri").GetString());
+        using var mixedJson = JsonDocument.Parse(mixedText);
+        Assert.Equal("подпись", mixedJson.RootElement[0].GetProperty("text").GetString());
+        Assert.Equal("data:image/png;base64,AQID", mixedJson.RootElement[1].GetProperty("uri").GetString());
+        // Одной строкой и с кириллицей как есть
+        Assert.DoesNotContain('\n', mixedText);
+        Assert.Contains("подпись", mixedText, StringComparison.Ordinal);
     }
 
     [Fact]
