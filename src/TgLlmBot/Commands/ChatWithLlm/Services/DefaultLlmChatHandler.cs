@@ -257,7 +257,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
     ///     tool-loop'а), повторяется так же, но сами вложения при этом исправны: они описываются
     ///     как не поместившиеся в запрос, а не как те, что сервер не смог открыть.
     /// </remarks>
-    private async Task<string> GenerateAnswerAsync(ChatWithLlmCommand command, LlmRequest request, CancellationToken cancellationToken)
+    private async Task<LlmAnswer> GenerateAnswerAsync(ChatWithLlmCommand command, LlmRequest request, CancellationToken cancellationToken)
     {
         var embedded = request.Embedded;
         var rejected = new List<EmbeddedMedia>();
@@ -291,7 +291,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                 Log.ResponseTruncatedByLength(_logger, command.Message.Chat.Id);
             }
 
-            return ExtractAnswer(response);
+            return new(ExtractAnswer(response), ToolCallsMark.Count(response));
         }
     }
 
@@ -368,8 +368,8 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             Log.LeakedReasoningRemoved(_logger, finalText.Length - withoutReasoning.Length);
         }
 
-        // Служебную разметку истории (заголовок, строку реплая, разделитель) модель
-        // воспроизводить не должна, но на всякий случай из начала ответа она вычищается
+        // Служебную разметку истории (заголовок, строку реплая, разделитель) и отметку о вызовах
+        // инструментов модель писать не должна, но на всякий случай из начала ответа они вычищаются
         var answer = ChatTranscriptFormat.StripLeakedMarkup(withoutReasoning).Trim();
         return string.IsNullOrWhiteSpace(answer) ? _options.DefaultResponse : answer;
     }

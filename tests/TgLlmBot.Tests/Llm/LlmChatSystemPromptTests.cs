@@ -51,6 +51,19 @@ public class LlmChatSystemPromptTests
     }
 
     [Fact]
+    public void Build_ExplainsToolCallsMarkAndForbidsWritingIt()
+    {
+        var prompt = LlmChatSystemPrompt.Build("Альфа", null, Capabilities);
+
+        // Модель может объяснить отметку участникам...
+        Assert.Contains($"начинается с отметки вида {ToolCallsMark.Format(3)}", prompt, StringComparison.Ordinal);
+        Assert.Contains("число - сколько было вызовов", prompt, StringComparison.Ordinal);
+        // ...но ставит её бот
+        Assert.Contains("дописывает отметку при отправке", prompt, StringComparison.Ordinal);
+        Assert.Contains("Сам такую отметку никогда не пиши", prompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Build_TellsToAddressMembersByNameAndNotByWhatTheNicknameSuggests()
     {
         var prompt = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities);

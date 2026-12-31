@@ -178,7 +178,7 @@ public class DefaultLlmChatHandlerTests
         var second = setup.Llm.Requests[1];
         Assert.Contains("video_url", second, StringComparison.Ordinal);
         Assert.Contains("[Результат инструмента обрезан", second, StringComparison.Ordinal);
-        Assert.Equal("На видео кот, а модель - тестовая", Assert.Single(setup.Telegram.Sent).Text);
+        Assert.Equal("[🛠️x1]\nНа видео кот, а модель - тестовая", Assert.Single(setup.Telegram.Sent).Text);
     }
 
     [Fact]
@@ -684,7 +684,48 @@ public class DefaultLlmChatHandlerTests
         await setup.RunAsync(current, Ivan);
 
         Assert.Equal(LlmChatPipeline.MaxToolIterations + 1, setup.Llm.Requests.Count);
-        Assert.Equal(answer, Assert.Single(setup.Telegram.Sent).Text);
+        Assert.Equal($"[🛠️x{LlmChatPipeline.MaxToolIterations}]\n{answer}", Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task ToolCalls_AnswerStartsWithTheirCount()
+    {
+        using var setup = new Setup(static (index, _) => index < 3
+            ? FakeLlmServer.ToolCallResponse("get_model_info")
+            : FakeLlmServer.TextResponse("Я работаю на тестовой модели"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, на какой ты модели?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal("[🛠️x3]\nЯ работаю на тестовой модели", Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task ToolCallsMark_WrittenByModelItself_DoesNotReachChat()
+    {
+        // Инструментов модель не вызывала, а отметку написала: в чате она соврала бы
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("[🛠️x2] Сейчас −5 °C"));
+        var current = setup.AddMessage(10, Ivan, "Альфа, какая погода?", 0);
+
+        await setup.RunAsync(current, Ivan);
+
+        Assert.Equal("Сейчас −5 °C", Assert.Single(setup.Telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task ToolCallsMark_ModelSeesItInQuoteButNotInItsOwnReply()
+    {
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Столько раз я вызывал инструменты"));
+        setup.AddMessage(8, Ivan, "Альфа, какая погода?", -3);
+        var answer = setup.AddMessage(9, Self, "[🛠️x2]\nСейчас −5 °C", -2, replyTo: 8);
+        answer.IsLlmReplyToMessage = true;
+        var current = setup.AddMessage(10, Ivan, "Альфа, а что за x2 в начале?", 0, replyTo: 9);
+
+        await setup.RunAsync(current, Ivan, replyTo: answer);
+
+        var request = Flatten(Assert.Single(setup.Llm.Requests));
+        Assert.Contains("<assistant>Сейчас −5 °C<user>", request, StringComparison.Ordinal);
+        Assert.Contains("↳ в ответ на твоё сообщение #9: «[🛠️x2] Сейчас −5 °C»", request, StringComparison.Ordinal);
     }
 
     /// <summary>

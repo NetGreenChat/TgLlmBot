@@ -30,6 +30,11 @@ namespace TgLlmBot.Commands.ChatWithLlm.Services;
 ///         лимиты Telegram API.
 ///     </para>
 ///     <para>
+///         Если модель вызывала инструменты, ответ начинается с отметки об этом
+///         (см. <see cref="ToolCallsMark" />). Она стоит отдельной строкой: на одной строке с ответом
+///         она сломала бы список, цитату или блок кода, с которых ответ начинается.
+///     </para>
+///     <para>
 ///         Если Telegram отверг часть (не разобрал разметку, часть вышла длиннее лимита и т.п.),
 ///         уже отправленные части не повторяются: оставшиеся, начиная с отвергнутой, уходят обычным
 ///         текстом кусками не длиннее лимита. Сбой сохранения в историю на доставку не влияет -
@@ -99,14 +104,14 @@ public sealed partial class LlmResponseDelivery
     ///     её и все следующие обычным текстом.
     /// </summary>
     /// <param name="command">Команда с сообщением, на которое отвечаем.</param>
-    /// <param name="answer">Ответ модели в Markdown.</param>
+    /// <param name="answer">Ответ модели.</param>
     /// <param name="customPrompt">Разовая просьба, под которой писался ответ, - уходит в историю вместе с ним.</param>
     /// <param name="progress">Сколько сообщений уже дошло до чата - обновляется по ходу отправки.</param>
     /// <param name="cancellationToken">Токен отмены.</param>
     [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
     public async Task DeliverAnswerAsync(
         ChatWithLlmCommand command,
-        string answer,
+        LlmAnswer answer,
         AppliedCustomPrompt customPrompt,
         LlmDeliveryProgress progress,
         CancellationToken cancellationToken)
@@ -115,24 +120,29 @@ public sealed partial class LlmResponseDelivery
         ArgumentNullException.ThrowIfNull(answer);
         ArgumentNullException.ThrowIfNull(customPrompt);
         ArgumentNullException.ThrowIfNull(progress);
+        var mark = ToolCallsMark.Format(answer.ToolCalls);
         string[] parts;
         try
         {
-            parts = _markdownConverter.ConvertToPartedTelegramMarkdown(answer, MarkdownPartLength)
+            parts = _markdownConverter.ConvertToPartedTelegramMarkdown(answer.Text, MarkdownPartLength)
                 .Select(static part => part.Trim())
                 .Where(static part => part.Length > 0)
                 .ToArray();
+            if (parts.Length > 0 && mark.Length > 0)
+            {
+                parts[0] = PrependMark(_markdownConverter.ConvertToSolidTelegramMarkdown(mark), parts[0]);
+            }
         }
         catch (Exception ex)
         {
             Log.MarkdownConversionFailed(_logger, ex);
-            await SendPlainTextAsync(command, answer, customPrompt, progress, ReplyTarget.For(command), cancellationToken);
+            await SendPlainTextAsync(command, PrependMark(mark, answer.Text), customPrompt, progress, ReplyTarget.For(command), cancellationToken);
             return;
         }
 
         if (parts.Length is 0)
         {
-            await SendPlainTextAsync(command, answer, customPrompt, progress, ReplyTarget.For(command), cancellationToken);
+            await SendPlainTextAsync(command, PrependMark(mark, answer.Text), customPrompt, progress, ReplyTarget.For(command), cancellationToken);
             return;
         }
 
@@ -260,6 +270,14 @@ public sealed partial class LlmResponseDelivery
         {
             await DescribeImageAsync(stored, image, cancellationToken);
         }
+    }
+
+    /// <summary>
+    ///     Отметка о вызовах инструментов отдельной строкой перед текстом. Без вызовов - просто текст.
+    /// </summary>
+    private static string PrependMark(string mark, string text)
+    {
+        return mark.Length is 0 ? text : $"{mark}\n{text}";
     }
 
     /// <summary>
