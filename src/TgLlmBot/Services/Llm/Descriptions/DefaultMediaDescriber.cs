@@ -33,7 +33,15 @@ namespace TgLlmBot.Services.Llm.Descriptions;
 /// </remarks>
 public partial class DefaultMediaDescriber : IMediaDescriber
 {
-    private const string ImageSystemPrompt = """
+    /// <summary>
+    ///     Одинаков для всех вложений. Указания по виду вложения сюда не входят: они стоят после него,
+    ///     иначе у картинки, стикера и видео было бы разное начало запроса, и историю чата после него
+    ///     сервер модели считал бы для каждого вида отдельно.
+    /// </summary>
+    private const string SystemPrompt =
+        "Ты описываешь вложения из группового чата, чтобы сохранить их в памяти бота. Вложение в запросе одно, задание - сразу после него.";
+
+    private const string ImageInstructions = """
                                              Ты описываешь изображение из группового чата, чтобы сохранить его в памяти бота.
                                              Опиши на русском языке: что изображено, объекты и их взаимное расположение, людей (внешность, одежда, действия, эмоции), фон, цвета, стиль изображения.
                                              Если это мем, скриншот, схема, график, таблица или код - подробно объясни их содержание и смысл. Скажи, какую шутку, реакцию или мысль изображение передаёт, если оно её передаёт.
@@ -43,7 +51,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
                                              Не цензурируй описание.
                                              """;
 
-    private const string StickerSystemPrompt = """
+    private const string StickerInstructions = """
                                                Ты описываешь стикер из Telegram, чтобы сохранить его в памяти бота.
                                                Опиши на русском языке: кто или что изображено, позу, жест, выражение лица и эмоцию, стиль рисунка, цвета, фон.
                                                Дословно приводи весь текст, который виден на стикере, сохраняя его исходный язык и орфографию.
@@ -54,7 +62,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
                                                Не цензурируй описание.
                                                """;
 
-    private const string AnimatedStickerSystemPrompt = """
+    private const string AnimatedStickerInstructions = """
                                                        Ты описываешь анимированный стикер из Telegram, чтобы сохранить его в памяти бота.
                                                        Опиши на русском языке: кто или что изображено, что происходит в анимации от начала до конца, движения и жесты, смену выражения лица и эмоций, стиль рисунка, цвета.
                                                        Дословно приводи весь текст, который на стикере появляется, сохраняя его исходный язык и орфографию.
@@ -65,7 +73,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
                                                        Не цензурируй описание.
                                                        """;
 
-    private const string VideoSystemPrompt = """
+    private const string VideoInstructions = """
                                              Ты описываешь видео из группового чата, чтобы сохранить его в памяти бота.
                                              Опиши на русском языке: что происходит от начала до конца, кто участвует (внешность, одежда, действия, эмоции), место действия, предметы, манеру съёмки или стиль рисунка.
                                              Дословно приводи весь текст, который виден в кадре - надписи, субтитры, интерфейс, - сохраняя его исходный язык и орфографию.
@@ -83,7 +91,7 @@ public partial class DefaultMediaDescriber : IMediaDescriber
     /// </summary>
     private const string CompactnessRequirements = """
                                                    Твоё описание останется в истории переписки надолго и станет единственным, что об этом вложении будет известно, - подробнее разглядывать его больше не будут.
-                                                   Обязательно сохрани: что изображено и что происходит; дословно весь видимый текст с его исходным языком и орфографией; детали, важные в контексте истории чата, если она приложена ниже.
+                                                   Обязательно сохрани: что изображено и что происходит; дословно весь видимый текст с его исходным языком и орфографией; детали, важные в контексте истории чата, если она приложена выше.
                                                    Смело выкидывай перечисление второстепенных предметов, цвета, освещение и композицию, если обсуждали не их.
                                                    Ответ - одним абзацем простого текста, без Markdown-разметки и без вступлений вроде "на изображении". Уложись в 1000 символов, лучше меньше.
                                                    """;
@@ -134,20 +142,24 @@ public partial class DefaultMediaDescriber : IMediaDescriber
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(request);
 
-        var systemPrompt = string.Join(Environment.NewLine, BuildSystemPrompt(request), CompactnessRequirements);
-        var userPrompt = BuildUserPrompt(request);
+        // История стоит раньше вложения: от одного описания к другому она только дописывается в конец,
+        // и сервер модели берёт её уже посчитанной (prefix cache). Всё, что относится к самому
+        // вложению, - после неё
+        var contents = new List<AIContent>(3);
+        var history = BuildHistoryPrompt(request);
+        if (history is not null)
+        {
+            contents.Add(new TextContent(history));
+        }
 
         // Носитель уезжает в запрос маркером: само вложение в тело допишет MultimodalChatClient,
         // а в логах останется промпт, а не мегабайт base64
-        var userMessage = new ChatMessage(ChatRole.User,
-        [
-            new AttachedMediaContent(request.Media),
-            new TextContent(userPrompt)
-        ]);
+        contents.Add(new AttachedMediaContent(request.Media));
+        contents.Add(new TextContent(BuildTaskPrompt(request, history is not null)));
         var context = new List<ChatMessage>
         {
-            new(ChatRole.System, systemPrompt),
-            userMessage
+            new(ChatRole.System, SystemPrompt),
+            new(ChatRole.User, contents)
         };
         // Инструменты не отдаём: задача чисто описательная, лазить в интернет за ней некуда.
         // Лимит токенов не ставим: потолок длины описания задан промптом
@@ -210,27 +222,55 @@ public partial class DefaultMediaDescriber : IMediaDescriber
     }
 
     /// <summary>
-    ///     Промпт зависит и от того, чем вложение было в чате, и от того, что модель реально увидит:
+    ///     Указания зависят и от того, чем вложение было в чате, и от того, что модель реально увидит:
     ///     у анимации, от которой осталось только статическое превью, описывать движение нечем.
     /// </summary>
-    private static string BuildSystemPrompt(MediaDescriptionRequest request)
+    private static string SelectInstructions(MediaDescriptionRequest request)
     {
         if (request.Media.Kind is PreparedMediaKind.Image)
         {
-            return request.Kind is DbMediaKind.Sticker ? StickerSystemPrompt : ImageSystemPrompt;
+            return request.Kind is DbMediaKind.Sticker ? StickerInstructions : ImageInstructions;
         }
 
         return request.Kind switch
         {
-            DbMediaKind.Sticker => AnimatedStickerSystemPrompt,
-            DbMediaKind.Animation or DbMediaKind.Video => VideoSystemPrompt,
-            _ => ImageSystemPrompt
+            DbMediaKind.Sticker => AnimatedStickerInstructions,
+            DbMediaKind.Animation or DbMediaKind.Video => VideoInstructions,
+            _ => ImageInstructions
         };
     }
 
-    private static string BuildUserPrompt(MediaDescriptionRequest request)
+    /// <summary>
+    ///     История чата - перед вложением, или <see langword="null" />, если её нет.
+    /// </summary>
+    private static string? BuildHistoryPrompt(MediaDescriptionRequest request)
     {
-        var builder = new StringBuilder(SelectUserPrompt(request));
+        var historyContext = request.HistoryContext?.Trim();
+        if (string.IsNullOrEmpty(historyContext))
+        {
+            return null;
+        }
+
+        return new StringBuilder()
+            .AppendLine("Вот история чата до сообщения с вложением, в хронологическом порядке. Каждое сообщение начинается с заголовка «#id | дата | автор», сообщения бота подписаны «(бот)», строка «↳ в ответ на ...» означает реплай, строки в квадратных скобках - вложения:")
+            .AppendLine("<history>")
+            .AppendLine(historyContext)
+            .AppendLine("</history>")
+            .AppendLine()
+            .AppendLine("А вот само вложение:")
+            .ToString();
+    }
+
+    /// <summary>
+    ///     Задание - после вложения: как описывать вложение такого вида и с каким текстом оно пришло.
+    /// </summary>
+    private static string BuildTaskPrompt(MediaDescriptionRequest request, bool hasHistory)
+    {
+        var builder = new StringBuilder(SelectInstructions(request))
+            .AppendLine()
+            .AppendLine(CompactnessRequirements)
+            .AppendLine()
+            .Append(SelectUserPrompt(request));
         var note = SelectMediaNote(request);
         if (note is not null)
         {
@@ -254,20 +294,14 @@ public partial class DefaultMediaDescriber : IMediaDescriber
                 .Append("Удели особое внимание деталям, которые нужны, чтобы понять этот текст, но сам на него не отвечай.");
         }
 
-        var historyContext = request.HistoryContext?.Trim();
-        if (!string.IsNullOrEmpty(historyContext))
+        if (hasHistory)
         {
             builder = builder
                 .AppendLine()
                 .AppendLine()
-                .AppendLine("Вот история чата до сообщения с вложением, в хронологическом порядке. Каждое сообщение начинается с заголовка «#id | дата | автор», сообщения бота подписаны «(бот)», строка «↳ в ответ на ...» означает реплай, строки в квадратных скобках - вложения:")
-                .AppendLine("<history>")
-                .AppendLine(historyContext)
-                .AppendLine("</history>")
-                .AppendLine()
                 // Запрет держится заметно лучше, когда стоит вплотную к самому заданию
-                .AppendLine("История нужна только как подсказка, какие детали вложения важно сохранить.")
-                .AppendLine("В описании не должно быть ни слова о ней: ни пересказа, ни имён, ни упоминания, кто что писал.");
+                .AppendLine("История чата выше нужна только как подсказка, какие детали вложения важно сохранить.")
+                .Append("В описании не должно быть ни слова о ней: ни пересказа, ни имён, ни упоминания, кто что писал.");
         }
 
         return builder.ToString();
