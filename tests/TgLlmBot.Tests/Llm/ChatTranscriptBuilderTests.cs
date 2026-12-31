@@ -250,6 +250,42 @@ public class ChatTranscriptBuilderTests
         Assert.Equal("Держи мем.", ChatTranscriptFormat.StripLeakedMarkup(answer));
     }
 
+    [Theory]
+    [InlineData("[🛠️x2] Держи ответ.")]
+    [InlineData("[🛠️x2]\n\nДержи ответ.")]
+    [InlineData("[🛠️x2]\n[🛠️x5]\nДержи ответ.")]
+    [InlineData("[🛠️x2]\n#4521 | 2026-12-04 10:15 | Альфа\nДержи ответ.")]
+    [InlineData("#4521 | 2026-12-04 10:15 | Альфа\n[🛠️x2]\nДержи ответ.")]
+    public void StripLeakedMarkup_RemovesToolCallsMark(string answer)
+    {
+        Assert.Equal("Держи ответ.", ChatTranscriptFormat.StripLeakedMarkup(answer));
+    }
+
+    [Fact]
+    public void StripLeakedMarkup_KeepsAnswerAboutToolCallsMark()
+    {
+        const string answer = "[🛠️x2] - это отметка: я дважды вызывал инструменты.";
+
+        Assert.Equal(answer, ChatTranscriptFormat.StripLeakedMarkup(answer));
+    }
+
+    [Fact]
+    public void BuildConversation_ShowsToolCallsMarkOnlyInQuotes()
+    {
+        DbChatMessage[] history =
+        [
+            User(30, Ivan, "Иван", "Альфа, какая погода?", 0),
+            Bot(31, "[🛠️x2]\nСейчас −5 °C", 1, 30),
+            User(32, Maria, "Мария", "холодно", 2, 31)
+        ];
+
+        var turns = Build(history);
+
+        // Что модель видит в своих репликах, то она и пишет дальше
+        Assert.Equal("Сейчас −5 °C", Assert.Single(turns, static x => x.Role == ChatRole.Assistant).Text);
+        Assert.Contains("↳ в ответ на твоё сообщение #31: «[🛠️x2] Сейчас −5 °C»", turns[^1].Text, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void BuildConversation_PointsHistoryAttachmentToItsMediaPart()
     {

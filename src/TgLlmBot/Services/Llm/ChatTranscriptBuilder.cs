@@ -33,7 +33,8 @@ namespace TgLlmBot.Services.Llm;
 ///     <para>
 ///         Бот видит и то, что сам отправил в чат: вложения его сообщений (например, картинка-ответ
 ///         на команду) описаны пометкой в конце user-блока перед его репликой, а у эфемерного
-///         сообщения - в той же служебной строке. В саму реплику они не попадают: что модель видит
+///         сообщения - в той же служебной строке. В саму реплику они не попадают, а отметка о вызовах
+///         инструментов (см. <see cref="ToolCallsMark" />) из неё убирается: что модель видит
 ///         в своих репликах, то она и пишет дальше.
 ///     </para>
 ///     <para>
@@ -470,27 +471,35 @@ public static class ChatTranscriptBuilder
             .ToArray();
 
         /// <summary>
-        ///     Текст сообщения. У альбома подпись лежит на одной из частей - берётся первая непустая.
+        ///     Текст сообщения. У ответа бота - только то, что написала модель, без отметки о вызовах
+        ///     инструментов (см. <see cref="ToolCallsMark" />).
         /// </summary>
-        public string Text => _parts
-            .Select(static x => (x.Text ?? x.Caption)?.Trim())
-            .FirstOrDefault(static x => !string.IsNullOrEmpty(x)) ?? string.Empty;
+        public string Text => IsBot ? ToolCallsMark.Strip(OriginalText).ToString() : OriginalText;
 
         public DbCustomPromptScope CustomPromptScope => ScopedPart?.CustomPromptScope ?? DbCustomPromptScope.None;
 
         public long? CustomPromptUserId => ScopedPart?.CustomPromptUserId;
 
         /// <summary>
-        ///     Чем сообщение цитируется в строке реплая: метки вложений и текст.
+        ///     Чем сообщение цитируется в строке реплая: метки вложений и текст - такой, каким его
+        ///     видят участники.
         /// </summary>
         public string QuoteText
         {
             get
             {
                 var markers = Media.Select(ChatTranscriptFormat.FormatMediaMarker);
-                return string.Join(' ', markers.Append(Text).Where(static x => x.Length > 0));
+                return string.Join(' ', markers.Append(OriginalText).Where(static x => x.Length > 0));
             }
         }
+
+        /// <summary>
+        ///     Текст сообщения, как он стоит в чате. У альбома подпись лежит на одной из частей -
+        ///     берётся первая непустая.
+        /// </summary>
+        private string OriginalText => _parts
+            .Select(static x => (x.Text ?? x.Caption)?.Trim())
+            .FirstOrDefault(static x => !string.IsNullOrEmpty(x)) ?? string.Empty;
 
         private DbChatMessage? ScopedPart => _parts.FirstOrDefault(static x => x.CustomPromptScope is not DbCustomPromptScope.None);
 

@@ -488,8 +488,8 @@ public static partial class ChatTranscriptFormat
 
     /// <summary>
     ///     Убирает из начала ответа модели служебную разметку, если та всё же её воспроизвела:
-    ///     заголовок сообщения, строку реплая, разделитель, строку с текущим временем или пометку
-    ///     о вложениях своей реплики. В чат это уходить не должно.
+    ///     заголовок сообщения, строку реплая, разделитель, строку с текущим временем, пометку
+    ///     о вложениях своей реплики или отметку о вызовах инструментов. В чат это уходить не должно.
     /// </summary>
     public static string StripLeakedMarkup(string text)
     {
@@ -497,6 +497,14 @@ public static partial class ChatTranscriptFormat
         var remaining = text.AsSpan().TrimStart();
         while (!remaining.IsEmpty)
         {
+            // Отметка бывает и на одной строке с ответом, поэтому она вычищается не построчно
+            var withoutMark = ToolCallsMark.Strip(remaining);
+            if (withoutMark.Length < remaining.Length)
+            {
+                remaining = withoutMark.TrimStart();
+                continue;
+            }
+
             var lineEnd = remaining.IndexOf('\n');
             var line = (lineEnd < 0 ? remaining : remaining[..lineEnd]).TrimEnd();
             if (!IsLeakedMarkupLine(line))

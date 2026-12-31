@@ -8,6 +8,7 @@ using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Resources;
 using TgLlmBot.Services.Telegram.Markdown;
 using TgLlmBot.Tests.Llm.Fakes;
+using TgLlmBot.Tests.Markdown;
 
 namespace TgLlmBot.Tests.Llm;
 
@@ -23,6 +24,8 @@ public class LlmResponseDeliveryTests
         Username = "alpha_test_bot"
     };
 
+    private static readonly LlmAnswer Answer = new("ответ", 0);
+
     [Fact]
     public async Task DeliverAnswer_ChainsPartsAsReplies()
     {
@@ -31,7 +34,7 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть 2", "часть 3"]);
         var progress = new LlmDeliveryProgress();
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
 
         var sent = telegram.Sent.ToArray();
         Assert.Equal(["часть 1", "часть 2", "часть 3"], sent.Select(static x => x.Text));
@@ -56,7 +59,7 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть\\. 2 *жирная*", "часть 3"]);
         var progress = new LlmDeliveryProgress();
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
 
         var sent = telegram.Sent.ToArray();
         Assert.Equal(2, sent.Length);
@@ -79,7 +82,7 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, new(), ["короткая часть", longPart, longPart]);
         var progress = new LlmDeliveryProgress();
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
 
         var sent = telegram.Sent.ToArray();
         Assert.Equal("короткая часть", sent[0].Text);
@@ -103,7 +106,7 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть 2"]);
         var progress = new LlmDeliveryProgress();
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
 
         // Ни фолбэка, ни сообщения об ошибке: одна попытка - и тишина
         Assert.Single(telegram.Calls);
@@ -138,7 +141,7 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть 2"]);
         var progress = new LlmDeliveryProgress();
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, AppliedCustomPrompt.None, progress, TestContext.Current.CancellationToken);
 
         Assert.Equal(["часть 1", "часть 2"], telegram.Calls.Select(static x => x.Text));
         Assert.Equal(2, progress.SentMessages);
@@ -150,8 +153,8 @@ public class LlmResponseDeliveryTests
         using var telegram = new FakeTelegramApi();
         var delivery = CreateDelivery(telegram, new(), ["часть 1", "часть 2"]);
 
-        await delivery.DeliverAnswerAsync(Command(threadId: 640, isTopic: true), "ответ", AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
-        await delivery.DeliverAnswerAsync(Command(threadId: 640, isTopic: false), "ответ", AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(threadId: 640, isTopic: true), Answer, AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(threadId: 640, isTopic: false), Answer, AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
 
         Assert.Equal([640, 640, null, null], telegram.Calls.Select(static x => x.MessageThreadId));
     }
@@ -164,9 +167,73 @@ public class LlmResponseDeliveryTests
         var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть 2"]);
         var customPrompt = AppliedCustomPrompt.ForUser(1001, "отвечай по-пиратски");
 
-        await delivery.DeliverAnswerAsync(Command(), "ответ", customPrompt, new(), TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), Answer, customPrompt, new(), TestContext.Current.CancellationToken);
 
         Assert.All(storage.Stored, x => Assert.Same(customPrompt, x.CustomPrompt));
+    }
+
+    [Fact]
+    public async Task DeliverAnswer_StartsWithToolCallsMarkOnItsOwnLine()
+    {
+        using var telegram = new FakeTelegramApi();
+        var storage = new FakeMessageStorage();
+        var delivery = CreateDelivery(telegram, storage, ["часть 1", "часть 2"]);
+
+        await delivery.DeliverAnswerAsync(Command(), new("ответ", 3), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+
+        // Отметка - только в начале ответа, а не в каждой его части
+        Assert.Equal(["\\[🛠️x3\\]\nчасть 1", "часть 2"], telegram.Sent.Select(static x => x.Text));
+    }
+
+    [Theory]
+    [InlineData("- первое\n- второе")]
+    [InlineData("> цитата\n> в две строки")]
+    [InlineData("```csharp\nvar x = 1;\n```")]
+    [InlineData("| a | b |\n|---|---|\n| 1 | 2 |")]
+    [InlineData("# Заголовок\n\nТекст со [ссылкой](https://example.test)")]
+    public async Task DeliverAnswer_ToolCallsMarkLeavesFormattingOfAnswerIntact(string markdown)
+    {
+        const string markLine = "[🛠️x2]\n";
+        using var telegram = new FakeTelegramApi();
+        var delivery = CreateDelivery(telegram, new(), new DefaultTelegramMarkdownConverter());
+
+        await delivery.DeliverAnswerAsync(Command(), new(markdown, 0), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+        await delivery.DeliverAnswerAsync(Command(), new(markdown, 2), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+
+        var parsed = telegram.Sent.Select(static x => TelegramMarkdownV2.Validate(x.Text!)).ToArray();
+        Assert.Equal(2, parsed.Length);
+        Assert.All(parsed, static x => Assert.True(x.Ok, x.Error));
+        Assert.Equal(markLine + parsed[0].Text, parsed[1].Text);
+        // Те же сущности, только сдвинутые на строку с отметкой
+        Assert.Equal(parsed[0].Entities.Select(static x => x with { Offset = x.Offset + markLine.Length }), parsed[1].Entities);
+    }
+
+    [Fact]
+    public async Task DeliverAnswer_KeepsToolCallsMarkInPlainTextFallback()
+    {
+        using var telegram = new FakeTelegramApi
+        {
+            Fail = static call => call.ParseMode == "MarkdownV2" ? "Bad Request: can't parse entities" : null
+        };
+        var delivery = CreateDelivery(telegram, new(), ["*часть* 1", "часть 2"]);
+
+        await delivery.DeliverAnswerAsync(Command(), new("ответ", 2), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+
+        Assert.Equal("[🛠️x2]\nчасть 1" + Environment.NewLine + Environment.NewLine + "часть 2", Assert.Single(telegram.Sent).Text);
+    }
+
+    [Fact]
+    public async Task DeliverAnswer_KeepsToolCallsMarkWhenAnswerCannotBeConverted()
+    {
+        using var telegram = new FakeTelegramApi();
+        var empty = CreateDelivery(telegram, new(), []);
+        var broken = CreateDelivery(telegram, new(), new BrokenConverter());
+
+        await empty.DeliverAnswerAsync(Command(), new("ответ", 1), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+        await broken.DeliverAnswerAsync(Command(), new("ответ", 1), AppliedCustomPrompt.None, new(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(["[🛠️x1]\nответ", "[🛠️x1]\nответ"], telegram.Sent.Select(static x => x.Text));
+        Assert.All(telegram.Sent, static x => Assert.Null(x.ParseMode));
     }
 
     [Fact]
@@ -192,9 +259,14 @@ public class LlmResponseDeliveryTests
 
     private static LlmResponseDelivery CreateDelivery(FakeTelegramApi telegram, FakeMessageStorage storage, string[] parts)
     {
+        return CreateDelivery(telegram, storage, new FixedPartsConverter(parts));
+    }
+
+    private static LlmResponseDelivery CreateDelivery(FakeTelegramApi telegram, FakeMessageStorage storage, ITelegramMarkdownConverter converter)
+    {
         return new(
             telegram.CreateClient(),
-            new FixedPartsConverter(parts),
+            converter,
             storage,
             NullLogger<LlmResponseDelivery>.Instance,
             TimeSpan.Zero);
@@ -225,16 +297,33 @@ public class LlmResponseDeliveryTests
         return new(message, UpdateType.Message, Self, message.Text);
     }
 
+    /// <summary>
+    ///     Готовые части вместо конвертации ответа. Всё остальное - например, отметку о вызовах
+    ///     инструментов - переводит настоящий конвертер.
+    /// </summary>
     private sealed class FixedPartsConverter(string[] parts) : ITelegramMarkdownConverter
     {
         public string[] ConvertToPartedTelegramMarkdown(string normalMarkdown, int partLengthLimit)
         {
-            return parts;
+            return parts.ToArray();
         }
 
         public string ConvertToSolidTelegramMarkdown(string normalMarkdown)
         {
-            return string.Join(Environment.NewLine, parts);
+            return new DefaultTelegramMarkdownConverter().ConvertToSolidTelegramMarkdown(normalMarkdown);
+        }
+    }
+
+    private sealed class BrokenConverter : ITelegramMarkdownConverter
+    {
+        public string[] ConvertToPartedTelegramMarkdown(string normalMarkdown, int partLengthLimit)
+        {
+            throw new InvalidOperationException("Broken converter");
+        }
+
+        public string ConvertToSolidTelegramMarkdown(string normalMarkdown)
+        {
+            throw new InvalidOperationException("Broken converter");
         }
     }
 }

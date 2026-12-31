@@ -35,9 +35,10 @@ namespace TgLlmBot.Services.Llm;
 public static class LlmChatPipeline
 {
     /// <summary>
-    ///     Сколько раундов модель может вызывать инструменты в одном запросе.
+    ///     Сколько раундов модель может вызывать инструменты в одном запросе. В одном раунде бывает
+    ///     и несколько вызовов сразу.
     /// </summary>
-    public const int MaxToolIterations = 8;
+    public const int MaxToolIterations = 30;
 
     /// <summary>
     ///     Что модель узнаёт на последнем раунде tool-loop'а, когда инструментов в запросе уже нет.
