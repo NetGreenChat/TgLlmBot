@@ -138,7 +138,7 @@ public class ChatTranscriptBuilderTests
     }
 
     [Fact]
-    public void BuildConversation_PrependsEarlierThreadMessagesWithoutDuplicates()
+    public void BuildConversation_PutsEarlierThreadMessagesAfterHistoryWithoutDuplicates()
     {
         DbChatMessage[] history =
         [
@@ -158,10 +158,13 @@ public class ChatTranscriptBuilderTests
         var text = Assert.Single(turns).Text;
         var start = text.IndexOf(ChatTranscriptFormat.ThreadStartNote, StringComparison.Ordinal);
         var root = text.IndexOf("Начало ветки: обсуждаем отпуск", StringComparison.Ordinal);
-        var reply = text.IndexOf("Предлагаю горы", StringComparison.Ordinal);
-        var gap = text.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal);
+        // В самой истории это сообщение процитировано строкой реплая - ищем его в ветке
+        var reply = text.IndexOf("Предлагаю горы", start, StringComparison.Ordinal);
+        var end = text.IndexOf(ChatTranscriptFormat.ThreadEndNote, StringComparison.Ordinal);
         var fresh = text.IndexOf("Свежая реплика ветки", StringComparison.Ordinal);
-        Assert.True(start == 0 && start < root && root < reply && reply < gap && gap < fresh);
+        var current = text.IndexOf(ChatTranscriptFormat.CurrentMessageMarker, StringComparison.Ordinal);
+        // Ветка у каждого запроса своя: перед историей она меняла бы её начало
+        Assert.True(fresh < start && start < root && root < reply && reply < end && end < current);
         Assert.Single(AllIndexes(text, "Свежая реплика ветки"));
         // Реплай в истории цитирует сообщение из ранней части ветки
         Assert.Contains("↳ в ответ на сообщение #6 от участника Мария (@мария): «Предлагаю горы»", text, StringComparison.Ordinal);
@@ -333,6 +336,73 @@ public class ChatTranscriptBuilderTests
         Assert.EndsWith("[К следующему ответу ты приложил вложение - картинка - это медиа-часть 1 этого запроса, смотри её сам]", turns[0].Text, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void BuildConversation_PutsBotAnswersOfEarlierThreadInAssistantTurnsAfterHistory()
+    {
+        DbChatMessage[] history = [User(100, Maria, "Мария", "Свежее сообщение", 50)];
+        DbChatMessage[] thread =
+        [
+            User(5, Ivan, "Иван", "Альфа, посоветуй горы", 0),
+            Bot(6, "Алтай", 1, 5)
+        ];
+
+        var turns = Build(history, thread: thread);
+
+        Assert.Equal([ChatRole.User, ChatRole.Assistant, ChatRole.User], turns.Select(static x => x.Role));
+        Assert.StartsWith("#100 | ", turns[0].Text, StringComparison.Ordinal);
+        Assert.EndsWith("Альфа, посоветуй горы", turns[0].Text, StringComparison.Ordinal);
+        Assert.Equal("Алтай", turns[1].Text);
+        Assert.StartsWith(ChatTranscriptFormat.ThreadEndNote, turns[2].Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildConversation_PutsAppliedCustomPromptBetweenHistoryAndCurrentMessage()
+    {
+        DbChatMessage[] history = [User(40, Ivan, "Иван", "Привет", 0)];
+
+        var personal = Assert.Single(Build(history, customPrompt: AppliedCustomPrompt.ForUser(Ivan, "отвечай по-пиратски"))).Text;
+        var chat = Assert.Single(Build(history, customPrompt: AppliedCustomPrompt.ForChat("отвечай стихами"))).Text;
+        var none = Assert.Single(Build(history)).Text;
+
+        Assert.Contains(
+            "[Дополнительная просьба к этому ответу. Иван (@иван), которому ты сейчас отвечаешь, попросил тебя о следующем:]" + Environment.NewLine
+            + "отвечай по-пиратски" + Environment.NewLine
+            + "[Конец дополнительной просьбы. Ты обязан следовать ей при формировании ответа.",
+            personal,
+            StringComparison.Ordinal);
+        Assert.Contains("[Дополнительная просьба к этому ответу. Для всего чата задано следующее:]" + Environment.NewLine + "отвечай стихами", chat, StringComparison.Ordinal);
+        Assert.DoesNotContain(ChatTranscriptFormat.AppliedCustomPromptStartPrefix, none, StringComparison.Ordinal);
+        foreach (var text in new[] { personal, chat })
+        {
+            var start = text.IndexOf(ChatTranscriptFormat.AppliedCustomPromptStartPrefix, StringComparison.Ordinal);
+            var end = text.IndexOf(ChatTranscriptFormat.AppliedCustomPromptEndPrefix, StringComparison.Ordinal);
+            Assert.True(text.IndexOf("Привет", StringComparison.Ordinal) < start);
+            Assert.True(start < end && end < text.IndexOf(ChatTranscriptFormat.CurrentMessageMarker, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void BuildConversation_PutsMediaBetweenHistoryTailAndCurrentMessage()
+    {
+        DbChatMessage[] history =
+        [
+            User(40, Ivan, "Иван", "Привет", 0),
+            Bot(41, "Привет!", 0, 40),
+            User(42, Maria, "Мария", "Хвост истории", 1)
+        ];
+        AIContent[] media = [new DataContent(new byte[] { 1, 2, 3 }, "image/png")];
+
+        var last = Build(history, media: media)[^1];
+
+        Assert.Equal(3, last.Contents.Count);
+        var tail = Assert.IsType<TextContent>(last.Contents[0]).Text;
+        Assert.EndsWith("Хвост истории" + Environment.NewLine + Environment.NewLine, tail, StringComparison.Ordinal);
+        Assert.Same(media[0], last.Contents[1]);
+        Assert.StartsWith(ChatTranscriptFormat.CurrentMessageMarker, Assert.IsType<TextContent>(last.Contents[2]).Text, StringComparison.Ordinal);
+        // Сразу после ответа бота хвоста нет - нет и пустой текстовой части
+        Assert.Equal(2, Build(history[..2], media: media)[^1].Contents.Count);
+    }
+
     private static DbChatMessageMedia Photo(string fileId, DbMediaRecognitionStatus status, string? description = null)
     {
         return new()
@@ -350,7 +420,9 @@ public class ChatTranscriptBuilderTests
         DbChatMessage[] history,
         DbChatMessage[]? thread = null,
         DateTimeOffset? now = null,
-        EmbeddedMediaReference[]? embedded = null)
+        EmbeddedMediaReference[]? embedded = null,
+        AppliedCustomPrompt? customPrompt = null,
+        AIContent[]? media = null)
     {
         var authors = ChatAuthorDirectory.FromMessages(history.Concat(thread ?? []));
         var request = new ChatConversationRequest(
@@ -359,8 +431,9 @@ public class ChatTranscriptBuilderTests
             [],
             new HashSet<int> { 999 },
             authors,
+            customPrompt ?? AppliedCustomPrompt.None,
             "#999 | 2026-12-04 10:15 | Иван (@иван)\nАльфа, что тут было?",
-            [],
+            media ?? [],
             embedded ?? [],
             now ?? Now);
         return ChatTranscriptBuilder.BuildConversation(request);

@@ -21,14 +21,6 @@ namespace TgLlmBot.Services.DataAccess.TelegramMessages;
 public class DefaultTelegramMessageStorage : ITelegramMessageStorage
 {
     /// <summary>
-    ///     Суммарный бюджет истории в символах. Описания вложений уезжают в контекст вместе
-    ///     с сообщениями и точно так же его съедают, поэтому считаются наравне с текстом.
-    /// </summary>
-    private const int ContextLengthBudget = 30000;
-
-    private const int ContextMessagesLimit = 200;
-
-    /// <summary>
     ///     Сколько недообработанных сообщений забирать за один проход подчистки.
     /// </summary>
     private const int UnfinishedMediaRecoveryLimit = 500;
@@ -60,12 +52,15 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
                                                    "{nameof(DbChatMessage.CustomPromptUserId)}"
                                                """;
 
+    private readonly ChatHistoryWindow _historyWindow;
     private readonly IServiceScopeFactory _serviceScopeFactory;
 
-    public DefaultTelegramMessageStorage(IServiceScopeFactory serviceScopeFactory)
+    public DefaultTelegramMessageStorage(IServiceScopeFactory serviceScopeFactory, ChatHistoryWindow historyWindow)
     {
         ArgumentNullException.ThrowIfNull(serviceScopeFactory);
+        ArgumentNullException.ThrowIfNull(historyWindow);
         _serviceScopeFactory = serviceScopeFactory;
+        _historyWindow = historyWindow;
     }
 
     public Task<DbChatMessage> StoreMessageAsync(Message message, User self, CancellationToken cancellationToken)
@@ -120,7 +115,7 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
     {
         ArgumentNullException.ThrowIfNull(message);
         cancellationToken.ThrowIfCancellationRequested();
-        return SelectContextMessagesCoreAsync(message.Chat.Id, message.MessageId, message.Date, cancellationToken);
+        return SelectContextMessagesCoreAsync(message.Chat.Id, message.MessageId, message.Date, ChatHistoryPurpose.Answer, cancellationToken);
     }
 
     public Task<DbChatMessage[]> SelectContextMessagesBeforeAsync(
@@ -130,7 +125,7 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return SelectContextMessagesCoreAsync(chatId, messageId, date, cancellationToken);
+        return SelectContextMessagesCoreAsync(chatId, messageId, date, ChatHistoryPurpose.MediaDescription, cancellationToken);
     }
 
     [SuppressMessage("ReSharper", "ConvertToUsingDeclaration")]
@@ -335,8 +330,9 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
     }
 
     /// <summary>
-    ///     Единая выборка истории по общему правилу (200 сообщений или 30 000 символов бюджета):
-    ///     все сообщения чата, отправленные раньше целевого, в порядке убывания даты.
+    ///     Единая выборка истории: последние сообщения чата, отправленные раньше целевого, в пределах
+    ///     окна (см. <see cref="ChatHistoryWindow" />). База отдаёт столько, сколько влезает в самое
+    ///     длинное окно, а с какого сообщения его начать, решает само окно.
     /// </summary>
     /// <remarks>
     ///     Бюджет длины считается по тексту, подписи и сжатым описаниям вложений. Описание вложения
@@ -352,6 +348,7 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
         long chatId,
         int messageId,
         DateTime cutoffDate,
+        ChatHistoryPurpose purpose,
         CancellationToken cancellationToken)
     {
         var resultAccumulator = new List<DbChatMessage>();
@@ -400,9 +397,9 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
                                        AND k."{nameof(DbKickedUser.UserId)}" = ch."{nameof(DbChatMessage.FromUserId)}"
                                 )
                               ORDER BY "{nameof(DbChatMessage.Date)}" DESC, "{nameof(DbChatMessage.MessageId)}" DESC
-                              LIMIT {ContextMessagesLimit}
+                              LIMIT {ChatHistoryWindow.MaxMessages}
                           ) as subquery
-                     WHERE cumulative_length <= {ContextLengthBudget} OR message_number = 1
+                     WHERE cumulative_length <= {ChatHistoryWindow.MaxChars} OR message_number = 1
                      ORDER BY "{nameof(DbChatMessage.Date)}" DESC, "{nameof(DbChatMessage.MessageId)}" DESC;
                      """,
                     chatIdParam,
@@ -415,7 +412,7 @@ public class DefaultTelegramMessageStorage : ITelegramMessageStorage
             }
         }
 
-        return resultAccumulator.ToArray();
+        return _historyWindow.Select(chatId, purpose, resultAccumulator.ToArray());
     }
 
     /// <summary>

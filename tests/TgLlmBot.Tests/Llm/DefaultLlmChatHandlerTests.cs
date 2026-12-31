@@ -321,6 +321,48 @@ public class DefaultLlmChatHandlerTests
     }
 
     [Fact]
+    public async Task NextRequest_StartsLikePreviousOneUpToWhatBelongedOnlyToThatAnswer()
+    {
+        // Всё, что бывает в запросе только ради одного ответа, - в первом из них сразу: ветка
+        // реплаев старше окна, персональная просьба, приложенная картинка из истории и время
+        using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("На картинке кот"));
+        setup.Storage.WindowStart = 100;
+        setup.AddMessage(5, Ivan, "Начало ветки: чей это кот?", -600);
+        var picture = Media(DbMediaKind.Photo, "p1");
+        picture.Status = DbMediaRecognitionStatus.Ready;
+        picture.ShortDescription = "Рыжий кот спит на клавиатуре";
+        setup.AddMessage(100, Maria, "Доброе утро", -30);
+        var replied = setup.AddMessage(101, Maria, null, -29, replyTo: 5, threadId: 5, media: picture);
+        setup.AddMessage(102, Ivan, "Хвост истории", -28);
+        setup.Preparer.Prepared["p1"] = PreparedMedia.Image([1, 2, 3], "image/png");
+        setup.Prompts.UserPrompt = "Отвечай по-пиратски";
+        var first = setup.AddMessage(103, Ivan, "Альфа, что на картинке?", -5, replyTo: 101, threadId: 5);
+
+        await setup.RunAsync(first, Ivan, replyTo: replied, threadId: 5);
+
+        Assert.Single(setup.Storage.History, static x => x.IsLlmReplyToMessage).Date = Now.AddMinutes(-4);
+        setup.Prompts.UserPrompt = null;
+        var second = setup.AddMessage(9000, Maria, "Альфа, а мне?", 30);
+        await setup.RunAsync(second, Maria);
+
+        Assert.Equal(2, setup.Llm.Requests.Count);
+        var before = Flatten(setup.Llm.Requests[0]);
+        var after = Flatten(setup.Llm.Requests[1]);
+        // В первом запросе своё есть, и всё оно - после истории
+        var ownPart = before.IndexOf(ChatTranscriptFormat.ThreadStartNote, StringComparison.Ordinal);
+        Assert.True(before.IndexOf("Хвост истории", StringComparison.Ordinal) < ownPart);
+        Assert.True(ownPart < before.IndexOf("Отвечай по-пиратски", StringComparison.Ordinal));
+        Assert.True(ownPart < before.IndexOf("<media>", StringComparison.Ordinal));
+        // Готовое описание в истории не подменяется ссылкой на приложенную картинку
+        Assert.Contains("[картинка: Рыжий кот спит на клавиатуре]", before[..ownPart], StringComparison.Ordinal);
+        // До этого места второй запрос совпадает с первым буква в букву - дальше идёт уже новое
+        Assert.StartsWith(before[..ownPart], after, StringComparison.Ordinal);
+        Assert.Contains("Альфа, что на картинке?", after[ownPart..], StringComparison.Ordinal);
+        Assert.Contains("<assistant>На картинке кот<user>", after[ownPart..], StringComparison.Ordinal);
+        Assert.DoesNotContain("Отвечай по-пиратски", after, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ReplyThread_BringsBackItsEarlierMessages()
     {
         using var setup = new Setup(static (_, _) => FakeLlmServer.TextResponse("Горы"));
@@ -340,7 +382,7 @@ public class DefaultLlmChatHandlerTests
         Assert.Contains(ChatTranscriptFormat.ThreadStartNote, conversation, StringComparison.Ordinal);
         Assert.Contains("Начало ветки: куда едем в отпуск?", conversation, StringComparison.Ordinal);
         Assert.Contains("Предлагаю горы", conversation, StringComparison.Ordinal);
-        Assert.Contains(ChatTranscriptFormat.ThreadGapNote, conversation, StringComparison.Ordinal);
+        Assert.Contains(ChatTranscriptFormat.ThreadEndNote, conversation, StringComparison.Ordinal);
         Assert.DoesNotContain("Офтоп номер 0", conversation, StringComparison.Ordinal);
     }
 
@@ -368,12 +410,14 @@ public class DefaultLlmChatHandlerTests
         Assert.Contains("#130 | ", conversation, StringComparison.Ordinal);
         Assert.Contains("#159 | ", conversation, StringComparison.Ordinal);
         Assert.DoesNotContain("#129 | ", conversation, StringComparison.Ordinal);
-        Assert.Contains(ChatTranscriptFormat.ThreadGapNote, conversation, StringComparison.Ordinal);
+        Assert.Contains(ChatTranscriptFormat.ThreadEndNote, conversation, StringComparison.Ordinal);
         Assert.Single(AllIndexes(conversation, "#160 | "));
         Assert.Single(AllIndexes(conversation, "#199 | "));
-        // Ранние сообщения ветки идут до пометки о разрыве, окно истории - после
-        Assert.True(conversation.IndexOf("#159 | ", StringComparison.Ordinal) < conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal));
-        Assert.True(conversation.IndexOf(ChatTranscriptFormat.ThreadGapNote, StringComparison.Ordinal) < conversation.IndexOf("#160 | ", StringComparison.Ordinal));
+        // Сначала окно истории, ранние сообщения ветки - после него, между своими пометками
+        var threadStart = conversation.IndexOf(ChatTranscriptFormat.ThreadStartNote, StringComparison.Ordinal);
+        Assert.True(conversation.IndexOf("#160 | ", StringComparison.Ordinal) < threadStart);
+        Assert.True(threadStart < conversation.IndexOf("#130 | ", StringComparison.Ordinal));
+        Assert.True(conversation.IndexOf("#159 | ", StringComparison.Ordinal) < conversation.IndexOf(ChatTranscriptFormat.ThreadEndNote, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -463,6 +507,32 @@ public class DefaultLlmChatHandlerTests
             IsAnimated = kind is DbMediaKind.Video or DbMediaKind.Animation,
             Status = DbMediaRecognitionStatus.Pending
         };
+    }
+
+    /// <summary>
+    ///     Запрос одной строкой в том порядке, в каком его читает модель; вложение - меткой.
+    /// </summary>
+    private static string Flatten(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        var builder = new StringBuilder();
+        foreach (var message in document.RootElement.GetProperty("messages").EnumerateArray())
+        {
+            builder.Append('<').Append(message.GetProperty("role").GetString()).Append('>');
+            var content = message.GetProperty("content");
+            if (content.ValueKind is JsonValueKind.String)
+            {
+                builder.Append(content.GetString());
+                continue;
+            }
+
+            foreach (var part in content.EnumerateArray())
+            {
+                builder.Append(part.TryGetProperty("text", out var text) ? text.GetString() : "<media>");
+            }
+        }
+
+        return builder.ToString();
     }
 
     private static string LastUserText(string body)

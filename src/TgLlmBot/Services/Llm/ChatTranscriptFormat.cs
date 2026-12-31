@@ -38,15 +38,28 @@ public static partial class ChatTranscriptFormat
 
     /// <summary>
     ///     Пометка перед ранними сообщениями ветки реплаев, которые в окно истории уже не влезли.
+    ///     Стоят они после истории, а не перед ней: ветка у каждого запроса своя, и перед историей
+    ///     она каждый раз меняла бы её начало.
     /// </summary>
     public const string ThreadStartNote =
-        "[Ниже - более ранние сообщения ветки реплаев, к которой относится новое сообщение: в последние сообщения чата они уже не попали]";
+        "[Ниже - более ранние сообщения ветки реплаев, к которой относится новое сообщение: они старше всей переписки выше и в неё уже не попали]";
 
     /// <summary>
-    ///     Пометка после ранних сообщений ветки: дальше идёт окно истории, а что было между ними, модель не видит.
+    ///     Пометка после ранних сообщений ветки: что было между ними и началом истории, модель не видит.
     /// </summary>
-    public const string ThreadGapNote =
-        "[Конец ранних сообщений ветки. Дальше - последние сообщения чата; что писали между ними, сюда не попало]";
+    public const string ThreadEndNote =
+        "[Конец ранних сообщений ветки. Что писали между ними и началом переписки выше, сюда не попало]";
+
+    /// <summary>
+    ///     Начало пометки перед дополнительной просьбой, под которой пишется этот ответ
+    ///     (см. <see cref="FormatAppliedCustomPrompt" />), - для системного промпта.
+    /// </summary>
+    public const string AppliedCustomPromptStartPrefix = "[Дополнительная просьба к этому ответу. ";
+
+    /// <summary>
+    ///     Начало пометки после дополнительной просьбы - для системного промпта.
+    /// </summary>
+    public const string AppliedCustomPromptEndPrefix = "[Конец дополнительной просьбы. ";
 
     /// <summary>
     ///     Пометка перед ответом бота, написанным без разовых просьб, - когда он идёт сразу за ответом
@@ -392,7 +405,34 @@ public static partial class ChatTranscriptFormat
     }
 
     /// <summary>
-    ///     Та же пометка, но внутри строки реплая на сообщение бота.
+    ///     Дополнительная просьба, под которой пишется этот ответ, - блоком между двумя пометками.
+    /// </summary>
+    /// <remarks>
+    ///     Стоит после истории, прямо перед новым сообщением, а не в системном промпте: персональная
+    ///     просьба у каждого участника своя, и перед историей она меняла бы начало запроса при каждой
+    ///     смене автора - сервер модели считал бы всю историю заново.
+    /// </remarks>
+    /// <param name="customPrompt">Просьба, которая действует на этот ответ.</param>
+    /// <param name="author">Подпись участника, которому бот отвечает, - для персональной просьбы.</param>
+    public static string FormatAppliedCustomPrompt(AppliedCustomPrompt customPrompt, string? author)
+    {
+        ArgumentNullException.ThrowIfNull(customPrompt);
+        var isPersonal = customPrompt.Scope is DbCustomPromptScope.Personal;
+        var start = isPersonal
+            ? $"{AppliedCustomPromptStartPrefix}{author}, которому ты сейчас отвечаешь, попросил тебя о следующем:]"
+            : $"{AppliedCustomPromptStartPrefix}Для всего чата задано следующее:]";
+        var others = isPersonal
+            ? "написанных под другими просьбами (перед ними стоит пометка в квадратных скобках) или вовсе без просьбы"
+            : "написанных под персональными просьбами отдельных участников (перед ними стоит пометка в квадратных скобках)";
+        return string.Join(
+            Environment.NewLine,
+            start,
+            customPrompt.Prompt,
+            $"{AppliedCustomPromptEndPrefix}Ты обязан следовать ей при формировании ответа. Действует только она: стиль своих прошлых ответов из истории, {others}, не перенимай]");
+    }
+
+    /// <summary>
+    ///     Та же пометка, что у <see cref="FormatCustomPromptNote" />, но внутри строки реплая на сообщение бота.
     /// </summary>
     public static string FormatReplyCustomPromptNote(DbCustomPromptScope scope, string? author)
     {
