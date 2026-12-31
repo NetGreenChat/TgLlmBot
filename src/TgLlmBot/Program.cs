@@ -416,6 +416,7 @@ public partial class Program
                     options.MigrationsAssembly(typeof(DesignTimeBotDbContextFactory).Assembly);
                 });
         });
+        builder.Services.AddSingleton<ChatHistoryWindow>();
         builder.Services.AddSingleton<ITelegramMessageStorage, DefaultTelegramMessageStorage>();
         builder.Services.AddSingleton<ITelegramKickedUsersStorage, DefaultTelegramKickedUsersStorage>();
         builder.Services.AddSingleton<ISystemPromptService, DefaultSystemPromptService>();

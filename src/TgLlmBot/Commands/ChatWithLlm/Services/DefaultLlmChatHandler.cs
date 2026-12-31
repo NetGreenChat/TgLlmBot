@@ -597,7 +597,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         var root = candidates.FirstOrDefault(x => x.MessageId == threadId);
         if (root is not null)
         {
-            budget -= MeasureChars(root);
+            budget -= ChatHistoryWindow.MeasureChars(root);
             selected.Add(root);
         }
 
@@ -606,7 +606,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
                      .OrderByDescending(static x => x.Date)
                      .ThenByDescending(static x => x.MessageId))
         {
-            var size = MeasureChars(candidate);
+            var size = ChatHistoryWindow.MeasureChars(candidate);
             if (size > budget)
             {
                 break;
@@ -620,13 +620,6 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             .OrderBy(static x => x.Date)
             .ThenBy(static x => x.MessageId)
             .ToArray();
-    }
-
-    private static int MeasureChars(DbChatMessage message)
-    {
-        return (message.Text?.Length ?? 0)
-               + (message.Caption?.Length ?? 0)
-               + message.Media.Sum(static x => x.ShortDescription?.Length ?? 0);
     }
 
     /// <summary>
