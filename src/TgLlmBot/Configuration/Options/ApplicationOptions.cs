@@ -4,6 +4,7 @@ using TgLlmBot.Configuration.Options.DataAccess;
 using TgLlmBot.Configuration.Options.Llm;
 using TgLlmBot.Configuration.Options.Mcp;
 using TgLlmBot.Configuration.Options.Telegram;
+using TgLlmBot.Configuration.Options.Tools;
 
 namespace TgLlmBot.Configuration.Options;
 
@@ -23,4 +24,9 @@ public class ApplicationOptions
     ///     MCP-серверы с инструментами для LLM. Необязательны: без секции бот работает без инструментов.
     /// </summary>
     public McpOptions? Mcp { get; set; }
+
+    /// <summary>
+    ///     Собственные инструменты бота. Необязательны: без секции все они выключены.
+    /// </summary>
+    public ToolsOptions? Tools { get; set; }
 }

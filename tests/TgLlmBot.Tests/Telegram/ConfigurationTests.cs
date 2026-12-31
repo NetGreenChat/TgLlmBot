@@ -76,6 +76,49 @@ public class ConfigurationTests
         Assert.Null(config.Mcp.Exa);
     }
 
+    [Fact]
+    public void WithoutToolsSection_HardwareInfoIsOff()
+    {
+        var config = Convert(ValidSettings);
+
+        Assert.Null(config.Tools.BotHardware);
+        Assert.Null(config.Tools.InferenceHardware);
+    }
+
+    [Fact]
+    public void EnabledHardwareInfo_KeepsItsOwnDescription()
+    {
+        var both = Convert(With(
+            ("Tools:BotHardware:Enabled", "true"),
+            ("Tools:BotHardware:Description", "  Мини-ПК, 16 ГБ DDR4 "),
+            ("Tools:InferenceHardware:Enabled", "true"),
+            ("Tools:InferenceHardware:Description", "Сервер с двумя видеокартами")));
+        // Описание осталось в настройках, но сам инструмент выключен
+        var onlyBot = Convert(With(
+            ("Tools:BotHardware:Enabled", "true"),
+            ("Tools:BotHardware:Description", "Мини-ПК"),
+            ("Tools:InferenceHardware:Enabled", "false"),
+            ("Tools:InferenceHardware:Description", "Сервер с двумя видеокартами")));
+
+        Assert.Equal("Мини-ПК, 16 ГБ DDR4", both.Tools.BotHardware?.Description);
+        Assert.Equal("Сервер с двумя видеокартами", both.Tools.InferenceHardware?.Description);
+        Assert.Equal("Мини-ПК", onlyBot.Tools.BotHardware?.Description);
+        Assert.Null(onlyBot.Tools.InferenceHardware);
+    }
+
+    [Theory]
+    [InlineData("Tools:BotHardware", null)]
+    [InlineData("Tools:BotHardware", "   ")]
+    [InlineData("Tools:InferenceHardware", "")]
+    [InlineData("Tools:InferenceHardware", "<INFERENCE_HARDWARE_DESCRIPTION>")]
+    public void EnabledHardwareInfoWithoutDescription_IsRejected(string section, string? description)
+    {
+        var error = Assert.Throws<ArgumentException>(() => Convert(With(($"{section}:Enabled", "true"), ($"{section}:Description", description))));
+
+        // Из сообщения понятно, какую настройку заполнить
+        Assert.Contains($"{section}:Description", error.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("<YOUR_GITHUB_PAT>", true)]
     [InlineData(" <x> ", true)]
@@ -114,6 +157,9 @@ public class ConfigurationTests
         var config = filled.GetTypedConfigurationFromOptions<ApplicationOptions, ApplicationConfiguration>(ApplicationConfiguration.Convert);
         Assert.NotNull(config.Mcp.Github);
         Assert.NotNull(config.Mcp.Exa);
+        // Описание железа у каждого своё: пока его не заполнили, инструменты выключены
+        Assert.Null(config.Tools.BotHardware);
+        Assert.Null(config.Tools.InferenceHardware);
     }
 
     [Fact]

@@ -52,6 +52,7 @@ using TgLlmBot.Services.DataAccess.TelegramMessages;
 using TgLlmBot.Services.Llm;
 using TgLlmBot.Services.Llm.Descriptions;
 using TgLlmBot.Services.Llm.Multimodal;
+using TgLlmBot.Services.Llm.Tools;
 using TgLlmBot.Services.Mcp.Clients.Exa;
 using TgLlmBot.Services.Mcp.Clients.Github;
 using TgLlmBot.Services.Mcp.Enums;
@@ -324,6 +325,7 @@ public partial class Program
             var loggerFactory = resolver.GetRequiredService<ILoggerFactory>();
             var mcpTools = resolver.GetRequiredService<IMcpToolsProvider>();
             var modelInfoTool = resolver.GetRequiredKeyedService<AIFunction>(ModelInfoFormatter.ToolServiceKey);
+            var hardwareInfoTools = resolver.GetKeyedServices<AIFunction>(HardwareInfoTools.ToolsServiceKey);
             // Мультимодальный клиент обязан стоять ниже FunctionInvokingChatClient: тот на каждом
             // раунде tool-loop'а дополняет список сообщений, и подменять тело запроса нужно по
             // актуальному списку, а не по тому, с которого начали
@@ -333,7 +335,7 @@ public partial class Program
                 .Build();
             return LlmChatPipeline.Create(
                 new MultimodalChatClient(logging, disableThinking: false),
-                () => [.. mcpTools.GetTools(), modelInfoTool],
+                () => [.. mcpTools.GetTools(), modelInfoTool, .. hardwareInfoTools],
                 loggerFactory);
         });
         // LLM - Media (тот же инстанс модели, но без инструментов: компактные описания вложений
@@ -402,6 +404,7 @@ public partial class Program
         builder.Services.AddHostedService<MediaRecognitionBackgroundService>();
         // LLM Chat
         builder.Services.AddModelInfoTool();
+        builder.Services.AddHardwareInfoTools(config.Tools);
         builder.Services.AddSingleton(new DefaultLlmChatHandlerOptions(config.Telegram.BotName, config.Llm.DefaultResponse, config.Llm.CjkGuard));
         builder.Services.AddSingleton<LlmResponseDelivery>();
         builder.Services.AddSingleton<ILlmChatHandler, DefaultLlmChatHandler>();
