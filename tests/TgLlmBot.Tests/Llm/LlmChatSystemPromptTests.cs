@@ -17,8 +17,8 @@ public class LlmChatSystemPromptTests
     [Fact]
     public void Build_ContainsNoTimestampAndIsStable()
     {
-        var first = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities, AppliedCustomPrompt.None, "Иван (@ivan)");
-        var second = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities, AppliedCustomPrompt.None, "Иван (@ivan)");
+        var first = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities);
+        var second = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities);
 
         Assert.Equal(first, second);
         // В примере заголовка есть дата, но текущего времени в промпте нет
@@ -29,7 +29,7 @@ public class LlmChatSystemPromptTests
     [Fact]
     public void Build_ExplainsServiceLinesOfTheTranscript()
     {
-        var prompt = LlmChatSystemPrompt.Build("Альфа", null, Capabilities, AppliedCustomPrompt.None, "Иван (@ivan)");
+        var prompt = LlmChatSystemPrompt.Build("Альфа", null, Capabilities);
 
         // Где искать текущее время
         Assert.Contains(ChatTranscriptFormat.CurrentTimeNotePrefix, prompt, StringComparison.Ordinal);
@@ -39,17 +39,21 @@ public class LlmChatSystemPromptTests
         Assert.Contains("содержимое недоступно, известны только метаданные", prompt, StringComparison.Ordinal);
         // Ранние сообщения ветки
         Assert.Contains("[Ниже - более ранние сообщения ветки реплаев", prompt, StringComparison.Ordinal);
+        // Дополнительная просьба: где её искать и что делать, если её нет
+        Assert.Contains($"между строками «{ChatTranscriptFormat.AppliedCustomPromptStartPrefix}...]» и «{ChatTranscriptFormat.AppliedCustomPromptEndPrefix}...]»", prompt, StringComparison.Ordinal);
+        Assert.Contains("отвечай в своём обычном стиле", prompt, StringComparison.Ordinal);
         Assert.Contains(ChatTranscriptFormat.NoCustomPromptNote, prompt, StringComparison.Ordinal);
         // Вложения собственных сообщений бота
         Assert.Contains(ChatTranscriptFormat.BotAttachmentsNotePrefix + "вложение - ...]", prompt, StringComparison.Ordinal);
-        // Медиа-части в истории
-        Assert.Contains("и в новом сообщении, и в истории - в строке написано «это медиа-часть N этого запроса»", prompt, StringComparison.Ordinal);
+        // Медиа-части и описание того же вложения в истории
+        Assert.Contains("медиа-частями прямо перед новым сообщением", prompt, StringComparison.Ordinal);
+        Assert.Contains("В истории у того же вложения может стоять и его описание", prompt, StringComparison.Ordinal);
     }
 
     [Fact]
     public void Build_TellsToAddressMembersByNameAndNotByWhatTheNicknameSuggests()
     {
-        var prompt = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities, AppliedCustomPrompt.None, "Roman Bukin (@vanbukin)");
+        var prompt = LlmChatSystemPrompt.Build("Альфа", "alpha_test_bot", Capabilities);
 
         // Создатель подписан так же, как в заголовках его сообщений: по голому «vanbukin» модель
         // имени не знала и выдумывала его из ника

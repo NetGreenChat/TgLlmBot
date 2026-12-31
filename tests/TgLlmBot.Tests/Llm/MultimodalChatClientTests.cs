@@ -62,6 +62,38 @@ public class MultimodalChatClientTests
     }
 
     [Fact]
+    public async Task GetResponseAsync_KeepsOrderOfTextAndMedia()
+    {
+        using var server = new FakeLlmServer();
+        using var client = new MultimodalChatClient(server.CreateChatClient(), false);
+        var image = PreparedMedia.Image(ImageBytes, "image/png");
+        var video = PreparedMedia.VideoFile(VideoBytes, "video/mp4");
+        ChatMessage[] messages =
+        [
+            new(ChatRole.User,
+            [
+                new TextContent("История \"чата\"\n\n"),
+                new AttachedMediaContent(image),
+                new TextContent("между"),
+                new AttachedMediaContent(video),
+                new TextContent("Что тут?")
+            ])
+        ];
+
+        await client.GetResponseAsync(messages, new ChatOptions(), TestContext.Current.CancellationToken);
+
+        using var document = JsonDocument.Parse(Assert.Single(server.Requests));
+        var content = document.RootElement.GetProperty("messages")[0].GetProperty("content");
+        Assert.Equal(["text", "image_url", "text", "video_url", "text"], content.EnumerateArray().Select(static x => x.GetProperty("type").GetString()));
+        // Текст перед вложением сервер модели берёт из prefix cache - он обязан дойти буква в букву
+        Assert.Equal("История \"чата\"\n\n", content[0].GetProperty("text").GetString());
+        Assert.Equal(image.DataUrl, content[1].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("между", content[2].GetProperty("text").GetString());
+        Assert.Equal(video.DataUrl, content[3].GetProperty("video_url").GetProperty("url").GetString());
+        Assert.Equal("Что тут?", content[4].GetProperty("text").GetString());
+    }
+
+    [Fact]
     public async Task GetResponseAsync_AppliesItsPatchesOnTopOfCallerFactoryWithoutMutatingCallerOptions()
     {
         using var server = new FakeLlmServer();

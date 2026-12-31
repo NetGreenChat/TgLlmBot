@@ -38,8 +38,17 @@ namespace TgLlmBot.Services.Llm;
 ///     </para>
 ///     <para>
 ///         Вложения сообщения, на которое отвечают, уезжают в запрос нативно - медиа-частями, - а
-///         само сообщение при этом часто ещё лежит в окне истории. В истории у таких вложений
-///         стоит ссылка на медиа-часть, а не состояние описания (см. <see cref="EmbeddedMediaReference" />).
+///         само сообщение при этом часто ещё лежит в окне истории. Пока такое вложение не описано,
+///         в истории у него стоит ссылка на медиа-часть, а не состояние описания
+///         (см. <see cref="EmbeddedMediaReference" />).
+///     </para>
+///     <para>
+///         Порядок частей запроса - от того, что не меняется, к тому, что в каждом запросе своё.
+///         История от запроса к запросу только дописывается в конец, и сервер модели берёт её уже
+///         посчитанной (prefix cache). Поэтому всё, что относится только к этому ответу, стоит после
+///         неё: ранние сообщения ветки, дополнительная просьба, вложения, само сообщение и текущее
+///         время. Окажись что-то из этого перед историей или внутри неё - после него пришлось бы
+///         считать заново всё.
 ///     </para>
 /// </remarks>
 public static class ChatTranscriptBuilder
@@ -48,8 +57,8 @@ public static class ChatTranscriptBuilder
 
     /// <summary>
     ///     Реплики запроса на ответ, без системного промпта. Последняя - user-реплика с хвостом
-    ///     истории после последнего ответа бота, самим сообщением, на которое бот отвечает, и
-    ///     служебной строкой с текущим временем в самом конце.
+    ///     истории после последнего ответа бота, всем, что относится только к этому ответу, самим
+    ///     сообщением, на которое бот отвечает, и служебной строкой с текущим временем в самом конце.
     /// </summary>
     public static ChatMessage[] BuildConversation(ChatConversationRequest request)
     {
@@ -72,6 +81,13 @@ public static class ChatTranscriptBuilder
         var embedded = new EmbeddedMediaLookup(request.EmbeddedMedia);
 
         var turns = new TurnSequence(request.Authors, lookup, embedded);
+        foreach (var entry in entries)
+        {
+            turns.Add(entry);
+        }
+
+        // Дальше - только то, что относится к этому ответу: следующий запрос до этого места
+        // начнётся точно так же
         if (thread.Count > 0)
         {
             turns.AddNote(ChatTranscriptFormat.ThreadStartNote);
@@ -80,12 +96,12 @@ public static class ChatTranscriptBuilder
                 turns.Add(entry);
             }
 
-            turns.AddNote(ChatTranscriptFormat.ThreadGapNote);
+            turns.AddNote(ChatTranscriptFormat.ThreadEndNote);
         }
 
-        foreach (var entry in entries)
+        if (request.CustomPrompt.IsApplied)
         {
-            turns.Add(entry);
+            turns.AddNote(ChatTranscriptFormat.FormatAppliedCustomPrompt(request.CustomPrompt, request.Authors.Resolve(request.CustomPrompt.UserId)));
         }
 
         return turns.Complete(request.CurrentMessageBlock, request.CurrentMessageMedia, request.CurrentTime);
@@ -314,20 +330,27 @@ public static class ChatTranscriptBuilder
 
         /// <summary>
         ///     Последняя user-реплика: хвост истории после последнего ответа бота и само сообщение,
-        ///     отделённое разделителем, - иначе модель отвечала бы на весь блок разом. Текущее время
-        ///     - в самом конце, после всего остального.
+        ///     отделённое разделителем, - иначе модель отвечала бы на весь блок разом. Вложения стоят
+        ///     прямо перед сообщением, после хвоста истории: он такой же и в следующем запросе. Текущее
+        ///     время - в самом конце, после всего остального.
         /// </summary>
         public ChatMessage[] Complete(string currentMessageBlock, IReadOnlyList<AIContent> currentMessageMedia, DateTimeOffset? currentTime)
         {
             FlushBotBlock();
+            var contents = new List<AIContent>(currentMessageMedia.Count + 2);
+            if (currentMessageMedia.Count > 0 && _userBlock.Count > 0)
+            {
+                contents.Add(new TextContent(string.Join(BlockSeparator, _userBlock) + BlockSeparator));
+                _userBlock.Clear();
+            }
+
+            contents.AddRange(currentMessageMedia);
             _userBlock.Add(string.Concat(ChatTranscriptFormat.CurrentMessageMarker, Environment.NewLine, currentMessageBlock));
             if (currentTime is { } now)
             {
                 _userBlock.Add(ChatTranscriptFormat.FormatCurrentTimeNote(now));
             }
 
-            var contents = new List<AIContent>(currentMessageMedia.Count + 1);
-            contents.AddRange(currentMessageMedia);
             contents.Add(new TextContent(string.Join(BlockSeparator, _userBlock)));
             _turns.Add(new ChatMessage(ChatRole.User, contents));
             _userBlock.Clear();
@@ -588,6 +611,7 @@ public sealed class ChatConversationRequest
         IReadOnlyCollection<DbChatMessage> quotedMessages,
         IReadOnlySet<int> excludedMessageIds,
         ChatAuthorDirectory authors,
+        AppliedCustomPrompt customPrompt,
         string currentMessageBlock,
         IReadOnlyList<AIContent> currentMessageMedia,
         IReadOnlyCollection<EmbeddedMediaReference> embeddedMedia,
@@ -598,6 +622,7 @@ public sealed class ChatConversationRequest
         ArgumentNullException.ThrowIfNull(quotedMessages);
         ArgumentNullException.ThrowIfNull(excludedMessageIds);
         ArgumentNullException.ThrowIfNull(authors);
+        ArgumentNullException.ThrowIfNull(customPrompt);
         ArgumentException.ThrowIfNullOrWhiteSpace(currentMessageBlock);
         ArgumentNullException.ThrowIfNull(currentMessageMedia);
         ArgumentNullException.ThrowIfNull(embeddedMedia);
@@ -606,6 +631,7 @@ public sealed class ChatConversationRequest
         QuotedMessages = quotedMessages;
         ExcludedMessageIds = excludedMessageIds;
         Authors = authors;
+        CustomPrompt = customPrompt;
         CurrentMessageBlock = currentMessageBlock;
         CurrentMessageMedia = currentMessageMedia;
         EmbeddedMedia = embeddedMedia;
@@ -642,19 +668,24 @@ public sealed class ChatConversationRequest
     public ChatAuthorDirectory Authors { get; }
 
     /// <summary>
+    ///     Дополнительная просьба, под которой пишется этот ответ.
+    /// </summary>
+    public AppliedCustomPrompt CustomPrompt { get; }
+
+    /// <summary>
     ///     Текущее сообщение, уже отформатированное как блок текста в том же формате, что и история.
     /// </summary>
     public string CurrentMessageBlock { get; }
 
     /// <summary>
     ///     Маркеры вложений, приложенных к запросу нативно: они встают в последнюю user-реплику
-    ///     перед текстом.
+    ///     прямо перед текущим сообщением.
     /// </summary>
     public IReadOnlyList<AIContent> CurrentMessageMedia { get; }
 
     /// <summary>
-    ///     Какие из вложений истории приложены к запросу нативно и какими медиа-частями: в строке
-    ///     такого вложения в истории стоит ссылка на медиа-часть, а не его описание.
+    ///     Какие из вложений истории приложены к запросу нативно, но ещё не описаны: в строке такого
+    ///     вложения в истории стоит ссылка на медиа-часть.
     /// </summary>
     public IReadOnlyCollection<EmbeddedMediaReference> EmbeddedMedia { get; }
 

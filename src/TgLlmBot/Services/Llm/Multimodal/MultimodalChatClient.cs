@@ -34,7 +34,8 @@ namespace TgLlmBot.Services.Llm.Multimodal;
 ///         (<see cref="MicrosoftExtensionsAIChatExtensions.AsOpenAIChatMessages" />): системный
 ///         промпт, вызовы инструментов и их результаты уходят байт в байт так же, как в запросах
 ///         без вложений. Своими руками собирается только сообщение с вложениями: медиа-части
-///         встают перед его текстом.
+///         встают ровно туда, где в нём стоят маркеры. Порядок важен: текст перед вложением сервер
+///         модели может взять из prefix cache, а всё, что после него, - уже нет.
 ///     </para>
 ///     <para>
 ///         Фабрика вызывающего кода не теряется: сначала вызывается она (патчи
@@ -143,7 +144,7 @@ public sealed class MultimodalChatClient : DelegatingChatClient
 
     /// <summary>
     ///     Сообщения раунда в формате провайдера: то же, что сериализовал бы сам коннектор,
-    ///     плюс медиа-части <c>image_url</c>/<c>video_url</c> перед текстом сообщения с вложениями.
+    ///     плюс медиа-части <c>image_url</c>/<c>video_url</c> на месте маркеров вложений.
     /// </summary>
     private static byte[] SerializeRoundMessages(List<ChatMessage> messages, ChatOptions? options)
     {
@@ -167,20 +168,16 @@ public sealed class MultimodalChatClient : DelegatingChatClient
 
             foreach (var message in messages)
             {
-                var media = message.Contents
-                    .OfType<AttachedMediaContent>()
-                    .Select(static content => content.Media)
-                    .ToArray();
-                var withoutMedia = media.Length is 0 ? message : WithoutMedia(message);
-                foreach (var sdkMessage in new[] { withoutMedia }.AsOpenAIChatMessages())
+                var hasMedia = message.Contents.Any(static content => content is AttachedMediaContent);
+                foreach (var sdkMessage in new[] { hasMedia ? WithoutMedia(message) : message }.AsOpenAIChatMessages())
                 {
-                    if (media.Length is 0)
+                    if (hasMedia)
                     {
-                        WriteSdkMessage(writer, sdkMessage);
+                        WriteSdkMessageWithMedia(writer, sdkMessage, message);
                     }
                     else
                     {
-                        WriteSdkMessageWithMedia(writer, sdkMessage, media);
+                        WriteSdkMessage(writer, sdkMessage);
                     }
                 }
             }
@@ -201,65 +198,73 @@ public sealed class MultimodalChatClient : DelegatingChatClient
     }
 
     /// <summary>
-    ///     Сообщение с вложениями: поля - как у SDK, но <c>content</c> - массив, где сначала идут
-    ///     медиа-части (модель должна увидеть вложения раньше, чем текст о них), а потом текстовые
-    ///     части сообщения в том виде, в каком их записал SDK.
+    ///     Сообщение с вложениями: поля - как у SDK, но <c>content</c> - массив, где медиа-части и
+    ///     текст идут в том же порядке, что и в исходном сообщении.
     /// </summary>
-    private static void WriteSdkMessageWithMedia(Utf8JsonWriter writer, OpenAIChatMessage message, PreparedMedia[] media)
+    private static void WriteSdkMessageWithMedia(Utf8JsonWriter writer, OpenAIChatMessage message, ChatMessage source)
     {
         var json = ModelReaderWriter.Write(message, WireOptions);
         using var document = JsonDocument.Parse(json.ToMemory());
-        var root = document.RootElement;
         writer.WriteStartObject();
-        var contentWritten = false;
-        foreach (var property in root.EnumerateObject())
+        foreach (var property in document.RootElement.EnumerateObject())
         {
-            if (property.NameEquals("content"u8))
+            if (!property.NameEquals("content"u8))
             {
-                WriteContentWithMedia(writer, property.Value, media);
-                contentWritten = true;
-                continue;
+                property.WriteTo(writer);
             }
-
-            property.WriteTo(writer);
         }
 
-        if (!contentWritten)
-        {
-            WriteContentWithMedia(writer, default, media);
-        }
-
-        writer.WriteEndObject();
-    }
-
-    private static void WriteContentWithMedia(Utf8JsonWriter writer, JsonElement content, PreparedMedia[] media)
-    {
         writer.WritePropertyName("content"u8);
         writer.WriteStartArray();
-        foreach (var item in media)
+        foreach (var content in source.Contents)
         {
-            WriteMediaPart(writer, item);
-        }
-
-        switch (content.ValueKind)
-        {
-            case JsonValueKind.String:
-                writer.WriteStartObject();
-                writer.WriteString("type"u8, "text"u8);
-                writer.WritePropertyName("text"u8);
-                content.WriteTo(writer);
-                writer.WriteEndObject();
-                break;
-            case JsonValueKind.Array:
-                foreach (var part in content.EnumerateArray())
-                {
-                    part.WriteTo(writer);
-                }
-
-                break;
+            if (content is AttachedMediaContent attached)
+            {
+                WriteMediaPart(writer, attached.Media);
+            }
+            else
+            {
+                WriteSdkParts(writer, source.Role, content);
+            }
         }
 
         writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    /// <summary>
+    ///     Часть сообщения в том виде, в каком её записал бы SDK. Одиночный текст он отдаёт строкой,
+    ///     а не частью массива, - такая строка превращается в текстовую часть.
+    /// </summary>
+    private static void WriteSdkParts(Utf8JsonWriter writer, ChatRole role, AIContent content)
+    {
+        foreach (var message in new[] { new ChatMessage(role, [content]) }.AsOpenAIChatMessages())
+        {
+            var json = ModelReaderWriter.Write(message, WireOptions);
+            using var document = JsonDocument.Parse(json.ToMemory());
+            if (!document.RootElement.TryGetProperty("content"u8, out var value))
+            {
+                continue;
+            }
+
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.String:
+                    writer.WriteStartObject();
+                    writer.WriteString("type"u8, "text"u8);
+                    writer.WritePropertyName("text"u8);
+                    value.WriteTo(writer);
+                    writer.WriteEndObject();
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var part in value.EnumerateArray())
+                    {
+                        part.WriteTo(writer);
+                    }
+
+                    break;
+            }
+        }
     }
 
     /// <summary>

@@ -411,7 +411,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         }
 
         var request = new LlmRequest(
-            LlmChatSystemPrompt.Build(_options.BotName, command.Self.Username, _capabilities, customPrompt, currentAuthor),
+            LlmChatSystemPrompt.Build(_options.BotName, command.Self.Username, _capabilities),
             contextMessages,
             thread,
             quoted,
@@ -488,15 +488,18 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
         IReadOnlyList<EmbeddedMedia> rejected)
     {
         var currentMessageBlock = BuildCurrentMessageBlock(command, request, embedded, rejected);
-        // Медиа-части идут перед текстом: маркеры подменит на image_url/video_url MultimodalChatClient,
-        // и модель увидит вложения раньше, чем текст о них
+        // Медиа-части идут прямо перед текстом сообщения: маркеры подменит на image_url/video_url
+        // MultimodalChatClient, и модель увидит вложения раньше, чем текст о них
         var currentMessageMedia = embedded
             .Select(static x => (AIContent) new AttachedMediaContent(x.Media))
             .ToArray();
-        // Сообщение, на которое отвечают, часто ещё в окне истории: там его вложения тоже
-        // ссылаются на свои медиа-части, а не на состояние описания
+        // Сообщение, на которое отвечают, часто ещё в окне истории: пока его вложение не описано,
+        // там стоит ссылка на медиа-часть, а не состояние описания. Готовое описание не трогаем:
+        // история должна остаться такой же, какой была в прошлом запросе и будет в следующем
         var embeddedReferences = embedded
-            .Select(static (x, i) => new EmbeddedMediaReference(x.Attachment.MessageId, x.Attachment.Media.Order, i + 1, IsStaticPreview(x)))
+            .Select(static (x, i) => (Item: x, PartNumber: i + 1))
+            .Where(static x => string.IsNullOrWhiteSpace(x.Item.Attachment.Media.ShortDescription))
+            .Select(static x => new EmbeddedMediaReference(x.Item.Attachment.MessageId, x.Item.Attachment.Media.Order, x.PartNumber, IsStaticPreview(x.Item)))
             .ToArray();
         var conversation = ChatTranscriptBuilder.BuildConversation(new(
             request.ContextMessages,
@@ -504,6 +507,7 @@ public partial class DefaultLlmChatHandler : ILlmChatHandler
             request.QuotedMessages,
             request.CurrentMessageIds,
             request.Authors,
+            request.CustomPrompt,
             currentMessageBlock,
             currentMessageMedia,
             embeddedReferences,

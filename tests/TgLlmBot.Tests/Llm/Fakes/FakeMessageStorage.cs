@@ -73,11 +73,18 @@ internal sealed class FakeMessageStorage : ITelegramMessageStorage
     /// </summary>
     public int ContextWindow { get; set; } = 200;
 
+    /// <summary>
+    ///     С какого сообщения начинается окно истории, если его начало стоит на месте, - как у
+    ///     настоящего хранилища между двумя переездами.
+    /// </summary>
+    public int? WindowStart { get; set; }
+
     public Task<DbChatMessage[]> SelectContextMessagesAsync(Message message, CancellationToken cancellationToken)
     {
         var rows = History
             .Where(x => x.ChatId == message.Chat.Id)
             .Where(x => x.Date < message.Date || (x.Date == message.Date && x.MessageId != 0 && x.MessageId < message.Id))
+            .Where(x => WindowStart is null || x.MessageId >= WindowStart)
             .OrderByDescending(static x => x.Date)
             .ThenByDescending(static x => x.MessageId)
             .Take(ContextWindow)
